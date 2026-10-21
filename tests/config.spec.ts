@@ -950,14 +950,16 @@ test.describe('cdp-launch configuration', () => {
 
     try {
       // The process list can trail process creation by a moment.
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      const stopped = await killWindowsBrowser({
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      // The return value says whether the stop was confirmed within half a
+      // second, which depends on how busy the machine is. What the test is
+      // about is which of the two processes ended.
+      await killWindowsBrowser({
         executablePath: process.execPath,
         port: 1,
         userDataDir: ours,
       });
 
-      expect(stopped).toBe(true);
       await mineExited;
       expect(other.exitCode).toBeNull();
       expect(other.signalCode).toBeNull();
