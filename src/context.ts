@@ -610,18 +610,23 @@ export class Context {
     const promise = this._browserContextPromise;
     this._browserContextPromise = undefined;
     await promise.then(async ({ browserContext, close }) => {
-      if (this.config.saveTrace) {
-        await browserContext.tracing.stop();
+      try {
+        if (this.config.saveTrace) {
+          await browserContext.tracing.stop();
+        }
+        if (this._interactiveTracing) {
+          // Best-effort: discard the in-progress interactive trace when the
+          // context is torn down (e.g. last tab closed) so state stays consistent.
+          await browserContext.tracing.stop().catch(() => {
+            // ignore
+          });
+          this._interactiveTracing = false;
+        }
+      } finally {
+        // A trace that cannot be stopped (the browser is already gone, say) must
+        // not leave the browser running and its profile claimed.
+        await close();
       }
-      if (this._interactiveTracing) {
-        // Best-effort: discard the in-progress interactive trace when the
-        // context is torn down (e.g. last tab closed) so state stays consistent.
-        await browserContext.tracing.stop().catch(() => {
-          // ignore
-        });
-        this._interactiveTracing = false;
-      }
-      await close();
     });
   }
   async dispose() {
@@ -691,15 +696,34 @@ export class Context {
       { ...this._clientInfo, preferredUserDataDir: this._userDataDir },
       this._abortController.signal
     );
-    const { browserContext, notice, userDataDir } = result;
-    this._userDataDir = userDataDir;
-    if (notice) {
-      this._pendingNotices.push(notice);
+    try {
+      await this._prepareBrowserContext(result);
+    } catch (error) {
+      // The browser is already running and, for a persistent profile, its folder
+      // is claimed; this handle is the only way to give both back. Dropping it
+      // would leak a browser per failed call and make the retry find its own
+      // profile "in use" and move to a numbered one.
+      await result.close().catch(logUnhandledError);
+      throw error;
     }
+    return result;
+  }
+  /** Bring a freshly created browser context up to this session's state. The
+   *  Context only records the new browser (profile, notice, tabs) once every step
+   *  that can throw has run, so a failed attempt leaves nothing behind: the retry
+   *  asks for the same profile as before and gets its notice again, rather than
+   *  skipping a notice that was never delivered. */
+  private async _prepareBrowserContext({
+    browserContext,
+    notice,
+    userDataDir,
+  }: Awaited<
+    ReturnType<BrowserContextFactory['createContext']>
+  >): Promise<void> {
     // A caller-supplied context (createConnection's contextGetter) can be running
     // an engine the config knows nothing about; fall back to the configured name
     // for the contexts that report no browser.
-    this._browserNameInUse = browserContext.browser()?.browserType().name();
+    const browserName = browserContext.browser()?.browserType().name();
     await this._applyCacheHeaderFallback(browserContext);
     await this._setupRequestInterception(browserContext);
     // Re-apply user routes and offline state so they survive a tab-close ->
@@ -715,10 +739,6 @@ export class Context {
     if (this.sessionLog) {
       await InputRecorder.create(this, browserContext);
     }
-    for (const page of browserContext.pages()) {
-      this._onPageCreated(page);
-    }
-    browserContext.on('page', (page) => this._onPageCreated(page));
     if (this.config.saveTrace) {
       await browserContext.tracing.start({
         name: 'trace',
@@ -727,7 +747,15 @@ export class Context {
         sources: false,
       });
     }
-    return result;
+    this._browserNameInUse = browserName;
+    this._userDataDir = userDataDir;
+    if (notice) {
+      this._pendingNotices.push(notice);
+    }
+    for (const page of browserContext.pages()) {
+      this._onPageCreated(page);
+    }
+    browserContext.on('page', (page) => this._onPageCreated(page));
   }
 }
 export class InputRecorder {
