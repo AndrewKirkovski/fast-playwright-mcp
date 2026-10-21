@@ -154,6 +154,9 @@ export class Response {
     const response: string[] = [];
     this._addDiffSectionToResponse(response);
     this._addResultSectionToResponse(response);
+    // After the result: batch execution previews only the first few lines of
+    // each step, and a notice at the top would push the step's own output out.
+    this._addNoticeSectionToResponse(response);
     this._addCodeSectionToResponse(response);
     const { shouldIncludeTabs, shouldIncludeSnapshot } =
       this._getInclusionFlags();
@@ -278,6 +281,15 @@ export class Response {
     );
   }
 
+  /** Report anything the session had to decide on the client's behalf — so far,
+   *  starting on a fallback browser profile. Drained from the context, so it is
+   *  said once rather than on every response. */
+  private _addNoticeSectionToResponse(response: string[]): void {
+    const notices = this._context.takeNotices();
+    if (notices.length) {
+      response.push('### Notice', notices.join('\n'), '');
+    }
+  }
   private _addResultSectionToResponse(response: string[]): void {
     if (this._result.length) {
       response.push('### Result', this._result.join('\n'), '');

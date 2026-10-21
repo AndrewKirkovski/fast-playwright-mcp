@@ -50,6 +50,14 @@ export type Config = {
     userDataDir?: string;
 
     /**
+     * Name of the persistent profile to use within this workspace. Give each
+     * concurrent agent its own name so they do not contend for one profile;
+     * without it, a server whose profile is already in use falls back to the
+     * next free one. Ignored when `userDataDir` is set.
+     */
+    profile?: string;
+
+    /**
      * Launch options passed to
      * @see https://playwright.dev/docs/api/class-browsertype#browser-type-launch-persistent-context
      *
@@ -68,6 +76,51 @@ export type Config = {
      * Chrome DevTools Protocol endpoint to connect to an existing browser instance in case of Chromium family browsers.
      */
     cdpEndpoint?: string;
+
+    /**
+     * Launch the browser binary directly with a CDP debugging port and connect
+     * over CDP, instead of letting Playwright own the browser process.
+     *
+     * Needed when the server and the browser sit on different sides of a
+     * process boundary that Playwright's pipe transport cannot cross — most
+     * commonly a server running inside WSL driving a Windows Chrome. Leave it
+     * unset for same-platform setups, which keep using Playwright's launcher.
+     *
+     * Requires a Chromium-family browser and `launchOptions.executablePath`.
+     */
+    cdpLaunch?: {
+      /**
+       * Whether the mode is on. In a config file the block's presence is the
+       * switch, so this defaults to `true` when the block is there; set it to
+       * `false` to keep the settings around without using them.
+       */
+      enabled?: boolean;
+
+      /** TCP port the spawned browser opens its DevTools endpoint on. */
+      port?: number;
+
+      /**
+       * Dedicated profile directory for the spawned browser, in a form that
+       * browser understands — a Windows path such as
+       * `C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222`
+       * when spawning a Windows binary from WSL. Use one directory per port and
+       * reuse it. It must be absolute and not the root of a drive or a folder
+       * directly in it; `~` and `%LOCALAPPDATA%` are not expanded. A profile that
+       * is already open in another window cannot be reused: the launch hands off
+       * to the running instance and never opens the debugging port.
+       */
+      userDataDir?: string;
+
+      /** Extra flags appended to the spawned browser's command line. */
+      args?: string[];
+
+      /**
+       * Run the spawned browser headless. Unlike `launchOptions.headless` this
+       * has no default: that one is derived from the local `DISPLAY`, which
+       * says nothing about a browser launched across a platform boundary.
+       */
+      headless?: boolean;
+    };
 
     /**
      * Remote endpoint to connect to an existing Playwright server.
@@ -120,6 +173,15 @@ export type Config = {
      * List of origins to block the browser to request. Origins matching both `allowedOrigins` and `blockedOrigins` will be blocked.
      */
     blockedOrigins?: string[];
+
+    /**
+     * Whether the browser HTTP cache is enabled. Defaults to false, so a page's
+     * own requests go to the network every time. Chromium disables the cache via
+     * CDP; Firefox instead sends `Cache-Control: no-cache, no-store, max-age=0`
+     * and `Pragma: no-cache` on every request, which the origin server sees.
+     * WebKit has no working equivalent and ignores this setting.
+     */
+    cacheEnabled?: boolean;
   };
 
   /**

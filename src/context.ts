@@ -41,6 +41,9 @@ export type NetworkConditions = {
   latency: number;
 };
 
+/** Factory name of a context supplied by an embedder through createConnection;
+ *  see SimpleBrowserContextFactory in index.ts. */
+const CALLER_SUPPLIED_FACTORY = 'custom';
 // Top-level regex literals (Biome: declare regex at top level).
 const REGEX_SPECIAL_CHARS = /[.+?^${}()|[\]\\]/g;
 const GLOB_STAR = /\*/g;
@@ -71,12 +74,28 @@ export class Context {
   private _offline = false;
   // CDP-backed network state (Chromium-only). Persisted on the Context so it
   // survives the tab-close -> lazy-recreate cycle and applies to new pages.
-  private _cacheDisabled = false;
+  // Seeded from config: the HTTP cache is disabled unless network.cacheEnabled.
+  private _cacheDisabled: boolean;
   private _networkConditions: NetworkConditions | undefined;
   private readonly _cdpSessions = new WeakMap<
     playwright.Page,
     Promise<playwright.CDPSession>
   >();
+  private readonly _cdpUnavailablePages = new WeakSet<playwright.Page>();
+  // Serialized CDP network state each page last accepted, so the re-application
+  // that every navigate/snapshot triggers costs nothing once it has landed.
+  private readonly _appliedCdpState = new WeakMap<playwright.Page, string>();
+  // The engine actually behind the browser context, which beats the configured
+  // name when a caller supplies its own context through createConnection().
+  private _browserNameInUse: string | undefined;
+  // Whether the no-cache fallback headers are on the context in use.
+  private _cacheHeadersApplied = false;
+  // Things the client should know about how the browser was obtained, drained
+  // into the next tool response.
+  private readonly _pendingNotices: string[] = [];
+  // Profile the browser was launched on, asked for again when the context is
+  // torn down and lazily recreated so the session keeps its state.
+  private _userDataDir: string | undefined;
   private _currentTab: Tab | undefined;
   private readonly _clientInfo: ClientInfo;
   private _batchExecutor: BatchExecutor | undefined;
@@ -92,6 +111,7 @@ export class Context {
     this.options = options;
     this._browserContextFactory = options.browserContextFactory;
     this._clientInfo = options.clientInfo;
+    this._cacheDisabled = !this._configuredCacheEnabled();
     testDebug('create context');
     Context._allContexts.add(this);
   }
@@ -126,9 +146,7 @@ export class Context {
     // Apply CDP network state before returning (the _onPageCreated hook also
     // fires it, but unawaited) so a navigate on this fresh tab is deterministically
     // throttled / cache-disabled. Re-sending is idempotent.
-    if (this._hasCdpNetworkState()) {
-      await this._applyCdpNetworkStateToPage(page);
-    }
+    await this._reapplyCdpNetworkState(page);
     contextDebug('New tab created successfully');
     return this._currentTab;
   }
@@ -151,9 +169,7 @@ export class Context {
         'Failed to ensure tab: current tab is null after creating page'
       );
     }
-    if (this._hasCdpNetworkState()) {
-      await this._applyCdpNetworkStateToPage(this._currentTab.page);
-    }
+    await this._reapplyCdpNetworkState(this._currentTab.page);
     return this._currentTab;
   }
   async ensureBrowserContext(): Promise<playwright.BrowserContext> {
@@ -196,15 +212,78 @@ export class Context {
   }
   /** Enable/disable the HTTP cache via CDP (Chromium-only). */
   async setCacheEnabled(enabled: boolean): Promise<void> {
+    await this._assertCdpNetworkControl();
+    const previous = this._cacheDisabled;
     this._cacheDisabled = !enabled;
-    await this._applyCdpNetworkStateToAllPages();
+    await this._applyOrRollback(() => {
+      this._cacheDisabled = previous;
+    });
+  }
+  /** Whether the HTTP cache is currently enabled. */
+  isCacheEnabled(): boolean {
+    return !this._cacheDisabled;
+  }
+  /** How this session controls the HTTP cache: over CDP on Chromium, through the
+   *  no-cache request headers config.ts put in contextOptions on Firefox, and not
+   *  at all on WebKit, which ignores those headers. Reports 'headers' only once a
+   *  context has actually received them, so it never describes a mechanism that
+   *  is not running. */
+  cacheControl(): 'cdp' | 'headers' | 'none' {
+    if (this._isChromium()) {
+      return 'cdp';
+    }
+    // Before a context exists there is nothing to have applied them to, so
+    // report the mechanism the next one will get rather than "no control".
+    const active = this._browserContextPromise
+      ? this._cacheHeadersApplied
+      : this._cacheFallbackWillApply();
+    return active ? 'headers' : 'none';
+  }
+  /** Whether this session gets the no-cache fallback headers: config.ts injects
+   *  them for Firefox with the cache off, and _applyCacheHeaderFallback puts them
+   *  on every context except one the caller owns. */
+  private _cacheFallbackWillApply(): boolean {
+    return (
+      this.config.browser.browserName === 'firefox' &&
+      !this._configuredCacheEnabled() &&
+      this._browserContextFactory.name !== CALLER_SUPPLIED_FACTORY
+    );
   }
   /** Set (or clear, with `undefined`) network throttling via CDP (Chromium-only). */
   async setNetworkConditions(
     conditions: NetworkConditions | undefined
   ): Promise<void> {
+    await this._assertCdpNetworkControl();
+    const previous = this._networkConditions;
     this._networkConditions = conditions;
-    await this._applyCdpNetworkStateToAllPages();
+    await this._applyOrRollback(() => {
+      this._networkConditions = previous;
+    });
+  }
+  /** Push a cache/throttle change the caller just made, putting the previous
+   *  state back if the browser refuses it — a connection that cannot open a CDP
+   *  session (the extension bridge) would otherwise leave the getters, and the
+   *  state new pages inherit, describing something nothing ever accepted. Pages
+   *  that did accept the change reconcile on their next re-application. */
+  private async _applyOrRollback(revert: () => void): Promise<void> {
+    try {
+      await this._applyCdpNetworkStateToAllPages();
+    } catch (error) {
+      revert();
+      throw error;
+    }
+  }
+  /** Refuse cache/throttle control on an engine that cannot do it, before the
+   *  caller changes any state. Reachable only when the configured browser name
+   *  that gated tool registration disagrees with the context actually in use. */
+  private async _assertCdpNetworkControl(): Promise<void> {
+    await this.ensureBrowserContext();
+    if (!this._isChromium()) {
+      throw new Error(
+        'Cache and throttle control are Chromium-only; this session is running ' +
+          `${this._browserNameInUse ?? this.config.browser.browserName}.`
+      );
+    }
   }
   /** Whether a request URL must be blocked under the configured
    *  allowed/blocked-origins policy. Mirrors `_setupRequestInterception` so
@@ -235,34 +314,97 @@ export class Context {
     return false;
   }
   /** Clear all network customizations: routes, cache override, throttling, and
-   *  offline. Useful because cache/throttle/offline persist across the
-   *  tab-close -> lazy-recreate cycle. */
-  async resetNetwork(): Promise<void> {
-    const hadCdpState = this._hasCdpNetworkState();
-    this._cacheDisabled = false;
+   *  offline. The cache goes back to the configured session default, not to
+   *  "enabled". Useful because cache/throttle/offline persist across the
+   *  tab-close -> lazy-recreate cycle.
+   *
+   *  Returns false when the browser would not accept the cache/throttle part, so
+   *  the caller can avoid claiming a state the browser is not actually in. */
+  async resetNetwork(): Promise<boolean> {
+    this._cacheDisabled = !this._configuredCacheEnabled();
     this._networkConditions = undefined;
     this._offline = false;
     await this.removeRoute();
     // Don't spin up a torn-down context just to reset it; cleared flags above
     // already take effect on the next lazy-recreate.
     if (!this._browserContextPromise) {
-      return;
+      return true;
     }
     const browserContext = await this.ensureBrowserContext();
     await browserContext.setOffline(false);
-    if (hadCdpState) {
-      // Push the cleared CDP state (cache on, no throttle) to all pages.
-      await this._applyCdpNetworkStateToAllPages();
-    }
+    // Push the reset state (configured cache default, no throttle) to every page,
+    // forced: this is the tool people reach for when the network state looks
+    // wrong, so it also retries pages an earlier push could not reach. Still
+    // best-effort — a reset that cleared routes and offline must not fail
+    // outright because a CDP session could not be opened; it reports the
+    // shortfall instead.
+    const applied = await Promise.all(
+      browserContext
+        .pages()
+        .map((page) => this._reapplyCdpNetworkState(page, true))
+    );
+    return applied.every(Boolean);
+  }
+  /** The session default for the HTTP cache: off unless `network.cacheEnabled`. */
+  private _configuredCacheEnabled(): boolean {
+    return this.config.network?.cacheEnabled ?? false;
+  }
+  /** Whether the browser in use speaks CDP. The CDP calls behind the cache and
+   *  throttle state have no Firefox/WebKit equivalent; the cache default is
+   *  applied there through no-cache request headers instead (see config.ts). */
+  private _isChromium(): boolean {
+    return (
+      (this._browserNameInUse ?? this.config.browser.browserName) === 'chromium'
+    );
   }
   /** True when per-page CDP network state (cache off / throttle) is active and
-   *  must be (re)applied to new/recreated pages. Only ever true on Chromium
-   *  (the cache/throttle tools are chromiumOnly). */
+   *  must be (re)applied to new/recreated pages. */
   private _hasCdpNetworkState(): boolean {
-    return this._cacheDisabled || this._networkConditions !== undefined;
+    return (
+      this._isChromium() &&
+      (this._cacheDisabled || this._networkConditions !== undefined)
+    );
   }
-  /** Lazily open (and cache) one CDP session per page. Throws a friendly error
-   *  on non-Chromium browsers where newCDPSession is unavailable. */
+  /** (Re)apply the current CDP network state to a page, before navigating it or
+   *  as soon as it appears.
+   *  Best-effort by design: this is upkeep for state that was already accepted,
+   *  and a Chromium connection that cannot service CDP attach requests — the
+   *  extension bridge, for one — must not lose the ability to open tabs. The
+   *  tools that set the state report their own failures, through
+   *  _applyCdpNetworkStateToAllPages. A page that rejects the state is skipped
+   *  until an explicit tool call gets it to accept one.
+   *
+   *  `force` sends the state even when it is now inert and retries a page that
+   *  was skipped, which is how a reset clears a throttle that is still live in
+   *  the browser. */
+  private async _reapplyCdpNetworkState(
+    page: playwright.Page,
+    force = false
+  ): Promise<boolean> {
+    // Inert state is only safe to skip for a page that was never pushed anything,
+    // which is what _appliedCdpState answers. A page that did accept a state the
+    // session has since abandoned — a rolled-back cache toggle, a throttle that
+    // failed on a sibling tab — still holds it and has to be corrected.
+    const needsPush =
+      force || this._hasCdpNetworkState() || this._appliedCdpState.has(page);
+    if (!(this._isChromium() && needsPush)) {
+      return true;
+    }
+    if (!force && this._cdpUnavailablePages.has(page)) {
+      return false;
+    }
+    try {
+      await this._applyCdpNetworkStateToPage(page);
+      return true;
+    } catch (error) {
+      this._cdpUnavailablePages.add(page);
+      logUnhandledError(error);
+      return false;
+    }
+  }
+  /** Lazily open (and cache) one CDP session per page. Only ever called for a
+   *  Chromium browser, so a failure means the connection itself cannot serve a
+   *  CDP session — the extension bridge does not forward Target.attachToTarget. */
   private _cdpSessionForPage(
     page: playwright.Page
   ): Promise<playwright.CDPSession> {
@@ -279,8 +421,9 @@ export class Context {
           // Don't keep a rejected promise cached — let the next call retry.
           this._cdpSessions.delete(page);
           throw new Error(
-            'Cache/throttle control requires a Chromium-based browser ' +
-              '(Chrome/Edge); CDP is unavailable on this browser. ' +
+            'Cache/throttle control needs a CDP session, which this browser ' +
+              'connection did not provide (connections through the --extension ' +
+              'bridge cannot). ' +
               `Original error: ${error instanceof Error ? error.message : String(error)}`
           );
         });
@@ -288,22 +431,44 @@ export class Context {
     }
     return session;
   }
-  /** Push the current cache + throttle state to one page over CDP. */
+  /** Push the current cache + throttle state to one page over CDP, unless that
+   *  page already holds it — CDP keeps the state per target across navigations,
+   *  so re-sending it on every navigate/snapshot would be pure round-trip cost. */
   private async _applyCdpNetworkStateToPage(
     page: playwright.Page
   ): Promise<void> {
-    const client = await this._cdpSessionForPage(page);
-    await client.send('Network.setCacheDisabled', {
-      cacheDisabled: this._cacheDisabled,
+    // Read the state once, up front, and send exactly what was read. The fields
+    // can change while the sends below are in flight — a sibling page's failure
+    // rolling the state back, or a second tool call — and a record that did not
+    // describe what the page received would make the next matching push look
+    // like a duplicate and be skipped.
+    const cacheDisabled = this._cacheDisabled;
+    const conditions = this._networkConditions;
+    const state = JSON.stringify({
+      cacheDisabled,
+      conditions: conditions ?? null,
     });
-    // Cache/throttle are online-only concerns and do NOT manage offline (that's
-    // browser_network_state_set, via Playwright's setOffline). `offline: false`
-    // here. Negative throughput / zero latency disables throttling (CDP). These
-    // two mechanisms are not designed to be combined — see the tool docs.
+    if (this._appliedCdpState.get(page) === state) {
+      return;
+    }
+    // Drop the record up front: if the pair of sends below fails halfway, the
+    // page holds a state no entry describes, and the next push must not be
+    // skipped as a duplicate.
+    this._appliedCdpState.delete(page);
+    const client = await this._cdpSessionForPage(page);
+    await client.send('Network.setCacheDisabled', { cacheDisabled });
+    // `offline` is a required field of emulateNetworkConditions, but offline mode
+    // belongs to browser_network_state_set, which goes through Playwright's own
+    // setOffline on its own CDP session. Chromium keeps these conditions per
+    // session, so passing false here does not put an offline page back online —
+    // 'the cache state can be changed while offline' in
+    // tests/network-control.spec.ts pins that. Throttling is the exception,
+    // because real conditions do supersede: see the test next to it. Negative
+    // throughput and zero latency mean "no throttling".
     await client.send(
       'Network.emulateNetworkConditions',
-      this._networkConditions
-        ? { offline: false, ...this._networkConditions }
+      conditions
+        ? { offline: false, ...conditions }
         : {
             offline: false,
             latency: 0,
@@ -311,7 +476,12 @@ export class Context {
             uploadThroughput: -1,
           }
     );
+    this._appliedCdpState.set(page, state);
+    this._cdpUnavailablePages.delete(page);
   }
+  /** Push the state to every page on behalf of a tool that just set it, so a
+   *  failure reaches the caller instead of being logged. Callers assert Chromium
+   *  first, through _assertCdpNetworkControl. */
   private async _applyCdpNetworkStateToAllPages(): Promise<void> {
     const browserContext = await this.ensureBrowserContext();
     await Promise.all(
@@ -370,11 +540,12 @@ export class Context {
     );
     this._tabs.push(newTab);
     this._currentTab ??= newTab;
-    // Re-apply CDP network state (cache off / throttle) to pages that appear
-    // after it was set — new tabs and pages of a lazily-recreated context.
-    if (this._hasCdpNetworkState()) {
-      this._applyCdpNetworkStateToPage(page).catch(logUnhandledError);
-    }
+    // Apply CDP network state (cache off / throttle) to pages that the browser
+    // opens on its own, and to pages of a lazily-recreated context. Unawaited:
+    // browser_navigate, browser_snapshot and browser_tab_list await the same work
+    // through ensureTab, and the remaining tab tools act on a page that has been
+    // around for at least one MCP round-trip.
+    this._reapplyCdpNetworkState(page).catch(logUnhandledError);
   }
   private _onPageClosed(tab: Tab) {
     const index = this._tabs.indexOf(tab);
@@ -404,6 +575,12 @@ export class Context {
     await this._closeBrowserContextPromise;
     this._closeBrowserContextPromise = undefined;
     contextDebug('Browser context closed');
+  }
+  /** Drain the notices raised while getting hold of a browser. Read once: they
+   *  describe a decision already made, so repeating them on every response
+   *  would be noise. */
+  takeNotices(): string[] {
+    return this._pendingNotices.splice(0, this._pendingNotices.length);
   }
   isRunningTool() {
     return this._isRunningTool;
@@ -452,6 +629,25 @@ export class Context {
     await this.closeBrowserContext();
     Context._allContexts.delete(this);
   }
+  /** Put the Firefox no-cache headers on the context. They travel in
+   *  contextOptions, which the factories that connect to an already-running
+   *  browser drop, so assert them here too — with the configured extraHTTPHeaders
+   *  included, since setExtraHTTPHeaders replaces the whole set rather than
+   *  merging. A context handed to us through the library API belongs to the
+   *  caller, who may have set headers we cannot see, so that one is left alone
+   *  and reported as uncontrolled. */
+  private async _applyCacheHeaderFallback(
+    browserContext: playwright.BrowserContext
+  ): Promise<void> {
+    if (!this._cacheFallbackWillApply()) {
+      return;
+    }
+    const headers = this.config.browser.contextOptions.extraHTTPHeaders;
+    if (headers) {
+      await browserContext.setExtraHTTPHeaders(headers);
+      this._cacheHeadersApplied = true;
+    }
+  }
   private async _setupRequestInterception(context: playwright.BrowserContext) {
     if (this.config.network?.allowedOrigins?.length) {
       await context.route('**', (route) => route.abort('blockedbyclient'));
@@ -492,10 +688,19 @@ export class Context {
     }
     contextDebug('Setting up new browser context');
     const result = await this._browserContextFactory.createContext(
-      this._clientInfo,
+      { ...this._clientInfo, preferredUserDataDir: this._userDataDir },
       this._abortController.signal
     );
-    const { browserContext } = result;
+    const { browserContext, notice, userDataDir } = result;
+    this._userDataDir = userDataDir;
+    if (notice) {
+      this._pendingNotices.push(notice);
+    }
+    // A caller-supplied context (createConnection's contextGetter) can be running
+    // an engine the config knows nothing about; fall back to the configured name
+    // for the contexts that report no browser.
+    this._browserNameInUse = browserContext.browser()?.browserType().name();
+    await this._applyCacheHeaderFallback(browserContext);
     await this._setupRequestInterception(browserContext);
     // Re-apply user routes and offline state so they survive a tab-close ->
     // lazy-recreate cycle (the browser context is rebuilt, but Context persists).

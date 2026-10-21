@@ -16,6 +16,7 @@
 import child_process from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, test } from './fixtures.js';
 
 test(
@@ -30,13 +31,16 @@ test(
     const file = testInfo.outputPath('main.cjs');
     const projectRoot = process.cwd();
 
-    // Normalize project root path for safe usage in import statement
-    const normalizedProjectRoot = path.resolve(projectRoot);
+    // import() needs a file:// URL on Windows, where a bare C:\ path is read as
+    // a URL with the scheme "c:". JSON.stringify quotes it safely for the script.
+    const libraryUrl = JSON.stringify(
+      pathToFileURL(path.resolve(projectRoot, 'index.js')).href
+    );
 
     await fs.writeFile(
       file,
       `
-    import('${normalizedProjectRoot}/index.js')
+    import(${libraryUrl})
       .then(playwrightMCP => playwrightMCP.createConnection())
       .then(() => {
         console.log('OK');

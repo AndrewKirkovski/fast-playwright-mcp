@@ -35,6 +35,7 @@ interface MockContext extends Partial<Context> {
   currentTab: () => MockTab | undefined;
   currentTabOrDie: () => MockTab;
   tabs: () => MockTab[];
+  takeNotices: () => string[];
   config: {
     imageResponses: 'allow';
   };
@@ -71,6 +72,7 @@ test.describe('Response Filtering', () => {
       currentTab: (): MockTab => mockTab,
       currentTabOrDie: (): MockTab => mockTab,
       tabs: (): MockTab[] => [mockTab],
+      takeNotices: (): string[] => [],
       config: {
         imageResponses: 'allow' as const,
       },

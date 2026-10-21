@@ -22,6 +22,11 @@ import { packageJSON } from './utils/package.js';
 import { startTraceViewerServer } from './utils/playwright-internal.js';
 import { logServerStart } from './utils/request-logger.js';
 
+/** commander reducer for repeatable options. */
+function collect(value: string, previous: string[] | undefined): string[] {
+  return [...(previous ?? []), value];
+}
+
 program
   .version(`Version ${packageJSON.version}`)
   .name(packageJSON.name)
@@ -46,8 +51,31 @@ program
     commaSeparatedList
   )
   .option('--cdp-endpoint <endpoint>', 'CDP endpoint to connect to.')
+  .option(
+    '--cdp-launch',
+    "launch the browser given by --executable-path with a CDP debugging port and connect over CDP, instead of letting Playwright own the browser process. Needed to drive a Windows browser from a server running inside WSL, where Playwright's pipe transport cannot cross the interop boundary. Requires --executable-path and --cdp-launch-user-data-dir."
+  )
+  .option(
+    '--cdp-launch-arg <arg>',
+    'extra flag to pass to the browser launched by --cdp-launch. Repeat for multiple flags.',
+    collect,
+    undefined
+  )
+  .option(
+    '--cdp-launch-port <port>',
+    'port the browser launched by --cdp-launch opens its CDP endpoint on. Default is 9222. A browser already listening there is reused.',
+    Number
+  )
+  .option(
+    '--cdp-launch-user-data-dir <path>',
+    'dedicated profile directory for the browser launched by --cdp-launch, in a form that browser understands (a Windows path such as C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222 when launching a Windows browser from WSL). Use one directory per port, below the root of a drive, and reuse it.'
+  )
   .option('--config <path>', 'path to the configuration file.')
   .option('--device <device>', 'device to emulate, for example: "iPhone 15"')
+  .option(
+    '--enable-cache',
+    "enable the browser HTTP cache. Disabled by default so a page's own requests always hit the network."
+  )
   .option('--executable-path <path>', 'path to the browser executable.')
   .option('--headless', 'run browser in headless mode, headed by default')
   .option(
@@ -69,6 +97,10 @@ program
   )
   .option('--output-dir <path>', 'path to the directory for output files.')
   .option('--port <port>', 'port to listen on for SSE transport.')
+  .option(
+    '--profile <name>',
+    'name of the persistent profile to use in this workspace. Give each concurrent agent its own name; without it, a server whose profile is in use falls back to the next free one.'
+  )
   .option(
     '--proxy-bypass <bypass>',
     'comma-separated domains to bypass proxy, for example ".com,chromium.org,.domain.com"'

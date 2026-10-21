@@ -224,15 +224,18 @@ test('sse transport browser lifecycle (persistent, multiclient)', async ({
     arguments: { url: server.HELLO_WORLD },
   });
 
+  // This server was given an explicit --user-data-dir, so a second client is
+  // refused rather than moved to a fallback profile: it asked for that exact
+  // directory. The refusal has to say so and point at the ways out.
   const { client: client2 } = await createSSEClient(url);
   const response = await client2.callTool({
     name: 'browser_navigate',
     arguments: { url: server.HELLO_WORLD },
   });
   expect(response.isError).toBe(true);
-  expect(response.content?.[0].text).toContain(
-    'use --isolated to run multiple instances of the same browser'
-  );
+  expect(response.content?.[0].text).toContain('told to use via userDataDir');
+  expect(response.content?.[0].text).toContain('--isolated');
+  expect(response.content?.[0].text).toContain('--profile');
 
   await client1.close();
   await client2.close();

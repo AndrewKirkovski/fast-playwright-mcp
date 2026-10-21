@@ -1,6 +1,6 @@
 import type * as playwright from 'playwright';
 import { z } from 'zod';
-import type { NetworkConditions } from '../context.js';
+import type { Context, NetworkConditions } from '../context.js';
 import {
   filterNetworkRequests,
   type NetworkFilterOptions,
@@ -241,11 +241,13 @@ const cacheSet = defineTool({
     title: 'Toggle HTTP cache',
     description:
       'Enable or disable the browser HTTP cache, like DevTools "Disable cache". ' +
-      'Chromium-only (Chrome/Edge) — uses CDP; not registered on Firefox/WebKit. ' +
-      'Applies to all tabs and persists across navigations and new tabs. ' +
-      'Independent of offline mode — do not combine with browser_network_state_set ' +
-      'offline (toggling offline while a cache/throttle override is active can ' +
-      'wedge requests); use browser_network_reset to clear.',
+      'The cache is off unless the server was started with --enable-cache or ' +
+      'network.cacheEnabled, so pass enabled: true to opt into caching until you ' +
+      'toggle it back or reset. Chromium-only (Chrome/Edge) — uses CDP; not registered ' +
+      'on Firefox/WebKit. Applies to all tabs and persists across navigations and ' +
+      'new tabs. Safe to combine with browser_network_state_set offline unless a ' +
+      'throttle is also active, since throttling owns the same CDP network ' +
+      'emulation. Use browser_network_reset to go back to the session default.',
     inputSchema: z.object({
       enabled: z
         .boolean()
@@ -354,9 +356,9 @@ const throttle = defineTool({
       'Chromium-only (Chrome/Edge); not registered on Firefox/WebKit. ' +
       'Pass a preset (use "none" to clear) OR custom downloadKbps/uploadKbps/latencyMs. ' +
       'Applies to all tabs and persists across navigations and new tabs. ' +
-      'Independent of offline mode — do not combine with browser_network_state_set ' +
-      'offline (toggling offline while throttling is active can wedge requests); ' +
-      'use browser_network_reset to clear.',
+      'Do not combine with browser_network_state_set offline: throttling owns the ' +
+      'same CDP network emulation, so the next navigation puts the page back ' +
+      'online. Clear the throttle first, or use browser_network_reset.',
     inputSchema: z.object({
       preset: z
         .enum(THROTTLE_PRESET_NAMES)
@@ -392,23 +394,45 @@ const throttle = defineTool({
   },
 });
 
+/** Say what the reset actually did, which depends on how much of the network the
+ *  browser lets us control. */
+function resetSummary(context: Context, applied: boolean): string {
+  const cache = context.isCacheEnabled() ? 'enabled' : 'disabled';
+  switch (context.cacheControl()) {
+    case 'none':
+      return (
+        'Network reset: routes removed and back online. This browser offers no ' +
+        'HTTP cache or throttle control, so neither was touched.'
+      );
+    case 'headers':
+      return (
+        'Network reset: routes removed and back online. On this browser the HTTP ' +
+        'cache is governed by the no-cache request headers set when the context ' +
+        'was created, which a reset does not change.'
+      );
+    default:
+      return applied
+        ? `Network reset: routes removed, cache ${cache}, throttling cleared, online.`
+        : `Network reset: routes removed and back online, but this browser connection refused the CDP call that sets the cache (${cache}) and clears throttling.`;
+  }
+}
+
 const networkReset = defineTool({
   capability: 'network',
   schema: {
     name: 'browser_network_reset',
     title: 'Reset network customizations',
     description:
-      'Clear all network customizations in one call: remove every route, ' +
-      're-enable the HTTP cache, clear throttling, and go back online. ' +
-      'Useful because cache/throttle/offline otherwise persist across navigations.',
+      'Clear all network customizations in one call: remove every route, go back ' +
+      'online, and on Chromium restore the configured HTTP cache default ' +
+      '(disabled unless --enable-cache) and clear throttling. Useful because ' +
+      'routes, cache, throttle and offline otherwise persist across navigations.',
     inputSchema: z.object({}),
     type: 'destructive',
   },
   handle: async (context, _params, response) => {
-    await context.resetNetwork();
-    response.addResult(
-      'Network reset: routes removed, cache enabled, throttling cleared, online.'
-    );
+    const applied = await context.resetNetwork();
+    response.addResult(resetSummary(context, applied));
   },
 });
 

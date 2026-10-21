@@ -342,6 +342,7 @@ export function createMockContext(tab: Tab): MockContext {
     currentTab: () => tab,
     currentTabOrDie: () => tab,
     tabs: () => [tab],
+    takeNotices: () => [],
     config: { imageResponses: 'include' },
   } as MockContext;
 }

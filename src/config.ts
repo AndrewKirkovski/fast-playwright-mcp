@@ -1,6 +1,6 @@
 import { promises as fsPromises } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
-import { join as pathJoin } from 'node:path';
+import { join as pathJoin, win32 } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright';
 import { devices } from 'playwright';
 import type { Config, ToolCapability } from '../config.js';
@@ -12,8 +12,13 @@ export type CLIOptions = {
   browser?: string;
   caps?: string[];
   cdpEndpoint?: string;
+  cdpLaunch?: boolean;
+  cdpLaunchArg?: string[];
+  cdpLaunchPort?: number;
+  cdpLaunchUserDataDir?: string;
   config?: string;
   device?: string;
+  enableCache?: boolean;
   executablePath?: string;
   headless?: boolean;
   host?: string;
@@ -23,6 +28,7 @@ export type CLIOptions = {
   sandbox?: boolean;
   outputDir?: string;
   port?: number;
+  profile?: string;
   proxyBypass?: string;
   proxyServer?: string;
   saveSession?: boolean;
@@ -32,6 +38,12 @@ export type CLIOptions = {
   userDataDir?: string;
   viewportSize?: string;
 };
+/** Conventional Chrome DevTools port, used when --cdp-launch-port is omitted. */
+export const DEFAULT_CDP_LAUNCH_PORT = 9222;
+
+/** A root (`C:\`, `/`) or a folder sitting directly in one (`C:\name`, `/name`). */
+const ROOT_OR_ROOT_CHILD = /^(?:[A-Za-z]:)?[\\/]+[^\\/]*[\\/]*$/;
+
 const defaultConfig: FullConfig = {
   browser: {
     browserName: 'chromium',
@@ -47,6 +59,9 @@ const defaultConfig: FullConfig = {
   network: {
     allowedOrigins: undefined,
     blockedOrigins: undefined,
+    // Cache off by default: agents re-navigate constantly and a warm cache
+    // silently serves stale assets. Opt back in with --enable-cache.
+    cacheEnabled: false,
   },
   server: {},
   saveTrace: false,
@@ -62,8 +77,33 @@ export type FullConfig = Config & {
   saveTrace: boolean;
   server: NonNullable<Config['server']>;
 };
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-cache, no-store, max-age=0',
+  Pragma: 'no-cache',
+};
+/** Chromium disables the HTTP cache over CDP at runtime (see Context). Firefox
+ *  has no CDP equivalent but does honour no-cache request headers, so it gets
+ *  those instead. WebKit ignores them for subresources — pinned by 'webkit has no
+ *  cache control' in tests/network-control.spec.ts — so it is left alone rather
+ *  than showing every origin server headers that buy nothing.
+ *  User-supplied headers win over the injected ones. */
+function applyCacheHeaderFallback(config: FullConfig): FullConfig {
+  if (config.network.cacheEnabled || config.browser.browserName !== 'firefox') {
+    return config;
+  }
+  config.browser.contextOptions = {
+    ...config.browser.contextOptions,
+    extraHTTPHeaders: {
+      ...NO_CACHE_HEADERS,
+      ...config.browser.contextOptions.extraHTTPHeaders,
+    },
+  };
+  return config;
+}
 export function resolveConfig(config: Config): FullConfig {
-  return mergeConfig(defaultConfig, config);
+  const result = mergeConfig(defaultConfig, normalizeDeclaredCdpLaunch(config));
+  validateCdpLaunchConfig(result);
+  return applyCacheHeaderFallback(result);
 }
 export async function resolveCLIConfig(
   cliOptions: CLIOptions
@@ -72,10 +112,150 @@ export async function resolveCLIConfig(
   const envOverrides = configFromEnv();
   const cliOverrides = configFromCLIOptions(cliOptions);
   let result = defaultConfig;
-  result = mergeConfig(result, configInFile);
+  result = mergeConfig(result, normalizeDeclaredCdpLaunch(configInFile));
   result = mergeConfig(result, envOverrides);
   result = mergeConfig(result, cliOverrides);
-  return result;
+  validateCdpLaunchConfig(result);
+  return applyCacheHeaderFallback(result);
+}
+
+/**
+ * In a config file — or a Config handed to createConnection — the block's
+ * presence is the switch, since there is no flag to pass, so treat it as
+ * enabled unless it says otherwise.
+ */
+function normalizeDeclaredCdpLaunch(declared: Config): Config {
+  const cdpLaunch = declared.browser?.cdpLaunch;
+  if (!cdpLaunch || cdpLaunch.enabled !== undefined) {
+    return declared;
+  }
+  return {
+    ...declared,
+    browser: {
+      ...declared.browser,
+      cdpLaunch: { ...cdpLaunch, enabled: true },
+    },
+  };
+}
+
+/**
+ * The profile path goes to the browser untouched: nothing expands `~` or
+ * `%LOCALAPPDATA%`, and a relative path lands in whatever folder the browser was
+ * started from. A folder directly in the root of a drive is refused as well,
+ * because that is where the stray profile folders of earlier test runs ended up.
+ * Both forms of separator are accepted because the path is in the browser's
+ * format, not necessarily the format of the platform this server runs on.
+ */
+function validateCdpLaunchUserDataDir(userDataDir: string): void {
+  if (!win32.isAbsolute(userDataDir)) {
+    throw new Error(
+      `--cdp-launch-user-data-dir must be an absolute path, got "${userDataDir}". ` +
+        'A relative path depends on the folder the browser starts in, and ~ and ' +
+        '%LOCALAPPDATA% are not expanded, so write the full path out ' +
+        '(for example C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222).'
+    );
+  }
+  if (ROOT_OR_ROOT_CHILD.test(win32.normalize(userDataDir))) {
+    throw new Error(
+      `--cdp-launch-user-data-dir must not be the root of a drive or file system, or a folder directly in it, got "${userDataDir}". ` +
+        'The browser would leave its profile folder there. Use a folder further down, ' +
+        'dedicated to one port (for example ' +
+        'C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222).'
+    );
+  }
+}
+
+/**
+ * --cdp-launch takes over browser startup from Playwright, so it needs enough
+ * information to do that job itself and cannot be combined with the options
+ * that assume Playwright is still in charge.
+ *
+ * This runs on the fully merged config rather than on one source, so a setup
+ * that spreads its options across an `env` block, the command line and a config
+ * file is judged on what it actually adds up to.
+ */
+function validateCdpLaunchConfig(config: FullConfig): void {
+  const { cdpLaunch, cdpEndpoint, browserName, launchOptions, userDataDir } =
+    config.browser;
+  if (!cdpLaunch) {
+    return;
+  }
+  if (!cdpLaunch.enabled) {
+    // Settings without the mode. Turned off on purpose is fine and simply
+    // means off; settings with nothing ever turning it on is a mistake worth
+    // reporting. `headless` is not counted — it rides along in this node for
+    // the launch path but is an ordinary option in its own right.
+    const tuned = [cdpLaunch.port, cdpLaunch.userDataDir, cdpLaunch.args].some(
+      (value) => value !== undefined
+    );
+    if (tuned && cdpLaunch.enabled === undefined) {
+      throw new Error(
+        '--cdp-launch-port, --cdp-launch-user-data-dir and --cdp-launch-arg only apply ' +
+          'together with --cdp-launch.'
+      );
+    }
+    config.browser.cdpLaunch = undefined;
+    return;
+  }
+  if (cdpEndpoint) {
+    throw new Error(
+      '--cdp-launch launches the browser itself and cannot be combined with --cdp-endpoint. ' +
+        'Use --cdp-endpoint alone to attach to a browser you started yourself.'
+    );
+  }
+  if (!launchOptions?.executablePath) {
+    throw new Error(
+      '--cdp-launch requires --executable-path pointing at the browser binary to launch.'
+    );
+  }
+  if (!cdpLaunch.userDataDir) {
+    throw new Error(
+      '--cdp-launch requires --cdp-launch-user-data-dir. It must be a dedicated profile ' +
+        'directory in a form the launched browser understands (a Windows path such as ' +
+        'C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222 when launching ' +
+        'a Windows browser from WSL), used for one port only, because a ' +
+        'profile that is already open makes the launch hand off to the running instance ' +
+        'and never open the debugging port.'
+    );
+  }
+  validateCdpLaunchUserDataDir(cdpLaunch.userDataDir);
+  if (browserName !== 'chromium') {
+    throw new Error(
+      `--cdp-launch speaks the Chrome DevTools Protocol and is not supported for ${browserName}.`
+    );
+  }
+  if (userDataDir) {
+    throw new Error(
+      '--user-data-dir has no effect with --cdp-launch, which does not go through ' +
+        "Playwright's persistent profile. Use --cdp-launch-user-data-dir instead."
+    );
+  }
+  if (launchOptions.proxy?.username || launchOptions.proxy?.password) {
+    // Chrome takes the proxy server on the command line but not the
+    // credentials — Playwright answers the 407 itself, which it can only do
+    // for a browser it launched. Better to say so than to let every request
+    // fail with nothing pointing at the cause.
+    throw new Error(
+      'Proxy credentials are not supported with --cdp-launch: the browser is launched ' +
+        'directly and there is no command line for them. Use a proxy that does not ' +
+        'require authentication, or drop --cdp-launch.'
+    );
+  }
+  cdpLaunch.port = validateCdpLaunchPort(cdpLaunch.port);
+}
+
+function validateCdpLaunchPort(port: number | undefined): number {
+  if (port === undefined) {
+    return DEFAULT_CDP_LAUNCH_PORT;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(
+      `--cdp-launch-port must be a whole number between 1 and 65535, got ${port}. ` +
+        'Port 0 is not usable here: the browser would pick a random port that the ' +
+        'server cannot then find.'
+    );
+  }
+  return port;
 }
 type BrowserParseResult = {
   browserName: 'chromium' | 'firefox' | 'webkit' | undefined;
@@ -222,6 +402,9 @@ function validateDeviceAndCDPOptions(cliOptions: CLIOptions): void {
   if (cliOptions.device && cliOptions.cdpEndpoint) {
     throw new Error('Device emulation is not supported with cdpEndpoint.');
   }
+  if (cliOptions.device && cliOptions.cdpLaunch) {
+    throw new Error('Device emulation is not supported with --cdp-launch.');
+  }
 }
 
 export function configFromCLIOptions(cliOptions: CLIOptions): Config {
@@ -312,9 +495,11 @@ function createBrowserConfig(
   const browser: Config['browser'] = {
     isolated: cliOptions.isolated,
     userDataDir: cliOptions.userDataDir,
+    profile: cliOptions.profile,
     launchOptions: createLaunchOptions(cliOptions, channel),
     contextOptions: createContextOptions(cliOptions),
     cdpEndpoint: cliOptions.cdpEndpoint,
+    cdpLaunch: createCdpLaunchConfig(cliOptions),
   };
 
   // Only include browserName if explicitly provided
@@ -323,6 +508,42 @@ function createBrowserConfig(
   }
 
   return { browser };
+}
+
+/**
+ * Build the cdpLaunch node from whatever this one source supplied. Options
+ * arrive split across the CLI, the environment and a config file, and each is
+ * turned into a Config on its own before they are merged — so this has to emit
+ * a partial node rather than insisting one source carries every field. Anything
+ * missing is filled in by another source at merge time, and the result is
+ * checked once, on the merged config, by validateCdpLaunchConfig.
+ */
+function createCdpLaunchConfig(
+  cliOptions: CLIOptions
+): NonNullable<BrowserUserConfig['cdpLaunch']> | undefined {
+  const suppliedHere = [
+    cliOptions.cdpLaunch,
+    cliOptions.cdpLaunchPort,
+    cliOptions.cdpLaunchUserDataDir,
+    cliOptions.cdpLaunchArg,
+    cliOptions.headless,
+  ].some((value) => value !== undefined);
+  if (!suppliedHere) {
+    return;
+  }
+  return {
+    // An explicit `false` is kept, so a later source can switch the mode off.
+    // A source that simply says nothing leaves this `undefined`, which the
+    // merge drops rather than letting it overrule a source that enabled it.
+    enabled: cliOptions.cdpLaunch,
+    port: cliOptions.cdpLaunchPort,
+    userDataDir: cliOptions.cdpLaunchUserDataDir,
+    args: cliOptions.cdpLaunchArg,
+    // Explicit intent only. browser.launchOptions.headless carries a default
+    // derived from the *local* DISPLAY, which says nothing about a browser we
+    // launch across a platform boundary.
+    headless: cliOptions.headless,
+  };
 }
 
 function createServerConfig(cliOptions: CLIOptions): Pick<Config, 'server'> {
@@ -339,6 +560,7 @@ function createNetworkConfig(cliOptions: CLIOptions): Pick<Config, 'network'> {
     network: {
       allowedOrigins: cliOptions.allowedOrigins,
       blockedOrigins: cliOptions.blockedOrigins,
+      cacheEnabled: cliOptions.enableCache,
     },
   };
 }
@@ -372,6 +594,7 @@ function populateNetworkOptions(options: CLIOptions): void {
   options.ignoreHttpsErrors = envToBoolean(
     process.env.PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS
   );
+  options.enableCache = envToBoolean(process.env.PLAYWRIGHT_MCP_CACHE_ENABLED);
   options.host = envToString(process.env.PLAYWRIGHT_MCP_HOST);
   options.port = envToNumber(process.env.PLAYWRIGHT_MCP_PORT);
 }
@@ -394,6 +617,7 @@ function populateDeviceOptions(options: CLIOptions): void {
   options.viewportSize = envToString(process.env.PLAYWRIGHT_MCP_VIEWPORT_SIZE);
   options.userAgent = envToString(process.env.PLAYWRIGHT_MCP_USER_AGENT);
   options.userDataDir = envToString(process.env.PLAYWRIGHT_MCP_USER_DATA_DIR);
+  options.profile = envToString(process.env.PLAYWRIGHT_MCP_PROFILE);
   options.storageState = envToString(process.env.PLAYWRIGHT_MCP_STORAGE_STATE);
 }
 
@@ -413,6 +637,13 @@ function populateOutputOptions(options: CLIOptions): void {
 function populateMiscellaneousOptions(options: CLIOptions): void {
   options.caps = commaSeparatedList(process.env.PLAYWRIGHT_MCP_CAPS);
   options.cdpEndpoint = envToString(process.env.PLAYWRIGHT_MCP_CDP_ENDPOINT);
+  options.cdpLaunch = envToBoolean(process.env.PLAYWRIGHT_MCP_CDP_LAUNCH);
+  options.cdpLaunchPort = envToNumber(
+    process.env.PLAYWRIGHT_MCP_CDP_LAUNCH_PORT
+  );
+  options.cdpLaunchUserDataDir = envToString(
+    process.env.PLAYWRIGHT_MCP_CDP_LAUNCH_USER_DATA_DIR
+  );
   options.config = envToString(process.env.PLAYWRIGHT_MCP_CONFIG);
 }
 async function loadConfig(configFile: string | undefined): Promise<Config> {
@@ -534,10 +765,32 @@ function createMergedBrowserConfig(
       ...pickDefined(base.browser?.contextOptions),
       ...pickDefined(overrides.browser?.contextOptions),
     },
+    cdpLaunch: mergeCdpLaunch(
+      base.browser?.cdpLaunch,
+      overrides.browser?.cdpLaunch
+    ),
   };
 
   handleNonChromiumChannel(browser);
   return browser;
+}
+
+/**
+ * Field-wise merge, so enabling the mode in one place and tuning it in another
+ * works — `PLAYWRIGHT_MCP_CDP_LAUNCH=true` in an `env` block with the port on
+ * the command line, say. A plain spread would drop whichever half came first.
+ */
+function mergeCdpLaunch(
+  base: BrowserUserConfig['cdpLaunch'],
+  overrides: BrowserUserConfig['cdpLaunch']
+): BrowserUserConfig['cdpLaunch'] {
+  if (!(base || overrides)) {
+    return;
+  }
+  return {
+    ...pickDefined(base ?? {}),
+    ...pickDefined(overrides ?? {}),
+  };
 }
 
 function handleNonChromiumChannel(browser: FullConfig['browser']): void {

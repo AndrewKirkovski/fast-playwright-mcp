@@ -36,6 +36,7 @@ export const extensionContextFactoryDebug = debug(
   'pw:mcp:extension:context-factory'
 );
 export const cdpRelayDebug = debug('pw:mcp:extension:cdp-relay');
+export const cdpLaunchDebug = debug('pw:mcp:cdp-launch');
 
 // Batch execution debug instances
 export const batchExecutorDebug = debug('pw:mcp:batch:executor');
