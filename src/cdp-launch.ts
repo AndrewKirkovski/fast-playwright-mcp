@@ -59,6 +59,14 @@ const POLL_INTERVAL_MS = 250;
 const STARTUP_TIMEOUT_MS = 30_000;
 /** Grace for a browser that holds the port but is not serving CDP yet. */
 const REUSE_PROBE_TIMEOUT_MS = 5000;
+/**
+ * How long to keep polling once the browser process we started has exited and
+ * the port is still shut. Starting against a profile that is already in use
+ * hands off to the browser holding it and exits within moments, and that
+ * browser may be one another server started a second ago that has not opened
+ * its port yet. Exported for the test that checks the wait.
+ */
+export const HANDOFF_GRACE_MS = 5000;
 /** Budget for the Windows-side cleanup, which shells out to PowerShell. */
 const WINDOWS_KILL_TIMEOUT_MS = 15_000;
 
@@ -150,7 +158,8 @@ function spawnBrowser(config: CdpLaunchConfig): SpawnOutcome {
 /**
  * Poll until the spawned browser answers on its debugging port, or the deadline
  * passes. Written as recursion rather than a loop so each attempt is a fresh
- * tick instead of an awaited iteration.
+ * tick instead of an awaited iteration. If the process we started exits first,
+ * only `HANDOFF_GRACE_MS` more is allowed, and never past the deadline.
  */
 async function waitForBrowser(
   port: number,
@@ -167,9 +176,16 @@ async function waitForBrowser(
       return version;
     }
   } else if (outcome.exited) {
-    // Our process is gone and nothing took the port — waiting out the full
-    // timeout would only delay the same answer.
-    return;
+    // Our process is gone and nothing has taken the port yet. Give a browser it
+    // handed off to a short time to open it, but not the full timeout: if
+    // nothing does, waiting longer would only delay the same answer. The
+    // earlier of the two limits wins on every pass, so the grace period starts
+    // at the first poll that sees the exit and does not slide forward after it.
+    return await waitForBrowser(
+      port,
+      Math.min(deadline, Date.now() + HANDOFF_GRACE_MS),
+      outcome
+    );
   }
   return await waitForBrowser(port, deadline, outcome);
 }
