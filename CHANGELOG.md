@@ -21,15 +21,14 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   `--cdp-launch-port` (default `9222`), `--cdp-launch-user-data-dir` (required; must be a dedicated
   profile, one per port, in the launched browser's own path format; a relative path or a folder
   directly in the root of a drive is refused, and for a `.exe` browser `/mnt/c/...` is read as
-  `C:\...` while any other path without a drive letter is refused), and repeatable
-  `--cdp-launch-arg`. Settings that configure a browser context Playwright would create
-  (`--storage-state`, `--user-agent`, `--viewport-size`, `--ignore-https-errors`,
-  `--block-service-workers`, `--profile`, `contextOptions`) are rejected, since this mode attaches
-  to the context the browser already has. Also
-  configurable as `browser.cdpLaunch` and via `PLAYWRIGHT_MCP_CDP_LAUNCH*`. The browser starts
-  lazily on first use, an existing one on the port is reused, and it outlives the server. Proxy,
-  sandbox and `launchOptions.args` settings are translated into browser flags; `--user-data-dir` and
-  non-Chromium browsers are rejected rather than silently ignored. Options may be spread across the
+  `C:\...` while any other path without a drive letter or share is refused), and repeatable
+  `--cdp-launch-arg`. Also configurable as `browser.cdpLaunch` and via `PLAYWRIGHT_MCP_CDP_LAUNCH*`.
+  The browser starts lazily on first use, an existing one on the port is reused, and it outlives the
+  server. Proxy, sandbox and `launchOptions.args` settings are translated into browser flags;
+  `--user-data-dir` and non-Chromium browsers are rejected rather than silently ignored, and so are
+  the settings that configure a browser context Playwright would create (`--storage-state`,
+  `--user-agent`, `--viewport-size`, `--ignore-https-errors`, `--block-service-workers`, `--profile`,
+  `contextOptions`), since this mode attaches to the context the browser already has. Options may be spread across the
   command line, an `env` block and a config file — they are combined first and validated once. A
   browser that starts but never becomes reachable is stopped rather than left running — by process
   group locally, and for a Windows binary launched from WSL by matching its dedicated profile
@@ -86,6 +85,19 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   `CSS.escape()` for Tailwind-style names (`hover:text-primary`, `text-[13px]`, `w-1/2`), `classList`
   instead of `className` (handles SVG `SVGAnimatedString`), and `try/catch` guards around selector
   strategies.
+- **`browser_network_requests` filters no longer return requests that were filtered out.** The
+  filtered result was matched back to the recorded requests by URL and method only, so a filter for
+  status 500 also returned the 200 of an earlier request to the same URL, and the summary counted
+  both. It now matches by identity and keeps the same order.
+- **A failed browser setup no longer leaks the browser.** When a step after the browser launched threw
+  (cache headers, routes, session recording, tracing), the handle that closes it was dropped: the
+  browser kept running, its profile stayed claimed, and each retry started another browser on the
+  next numbered profile. Setup now closes the browser and rethrows the original error. A context
+  supplied through `createConnection` is left open, as before.
+- **`--cdp-launch` waits for a shared browser instead of failing.** Two servers on the same port and
+  profile starting together both start Chrome, and the second one hands off to the first and exits
+  before the first has opened its debugging port. The second server used to fail at once with
+  "exited without opening a CDP endpoint"; it now waits up to 5 seconds for the port.
 
 ### Security
 - Bumped `@modelcontextprotocol/sdk` `^1.16.0` → `^1.29.0` (resolved 1.29.0).
