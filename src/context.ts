@@ -702,8 +702,12 @@ export class Context {
       // The browser is already running and, for a persistent profile, its folder
       // is claimed; this handle is the only way to give both back. Dropping it
       // would leak a browser per failed call and make the retry find its own
-      // profile "in use" and move to a numbered one.
-      await result.close().catch(logUnhandledError);
+      // profile "in use" and move to a numbered one. A context the caller
+      // supplied is theirs: it may be shared or already in use, so a setup error
+      // is not a reason to close it, and it was left alone before this existed.
+      if (this._browserContextFactory.name !== CALLER_SUPPLIED_FACTORY) {
+        await result.close().catch(logUnhandledError);
+      }
       throw error;
     }
     return result;

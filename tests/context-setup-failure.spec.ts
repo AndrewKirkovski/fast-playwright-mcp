@@ -91,13 +91,14 @@ function createContextWithFakeBrowsers(
   {
     closeFailure,
     setupFails = true,
-  }: { closeFailure?: Error; setupFails?: boolean } = {}
+    factoryName = 'persistent',
+  }: { closeFailure?: Error; setupFails?: boolean; factoryName?: string } = {}
 ) {
   const setupFailure = new Error(`${step} failed`);
   const launched: LaunchedBrowser[] = [];
   const requestedProfiles: (string | undefined)[] = [];
   const factory: BrowserContextFactory = {
-    name: 'persistent',
+    name: factoryName,
     description: 'fake',
     createContext: (clientInfo) => {
       requestedProfiles.push(clientInfo.preferredUserDataDir);
@@ -180,6 +181,20 @@ test('an error from closing the failed browser does not hide the setup error', a
   expect(launched).toHaveLength(2);
 
   await context.dispose();
+});
+
+test('a context supplied by the caller is not closed when setup fails', async () => {
+  // createConnection's context getter hands over a context the embedder owns,
+  // possibly one it shares or has already started tracing on. A setup error
+  // must not destroy it; the error still reaches the caller unchanged.
+  const { context, setupFailure, launched } = createContextWithFakeBrowsers(
+    TRACING_STEP,
+    { factoryName: 'custom' }
+  );
+
+  await expect(context.ensureBrowserContext()).rejects.toBe(setupFailure);
+  expect(closeCounts(launched)).toEqual([0]);
+  expect(context.tabs()).toEqual([]);
 });
 
 test('the browser is closed even when its trace cannot be stopped', async () => {
