@@ -12,6 +12,26 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
 ## [Unreleased]
 
 ### Added
+- **`--cdp-launch` — drive a Windows browser from a server running inside WSL.** Playwright always
+  launches Chromium with `--remote-debugging-pipe` and drives it over inherited file descriptors,
+  which do not survive the WSL → Windows interop boundary, so `--executable-path` pointed at
+  `chrome.exe` from WSL starts a browser that immediately dies ("Remote debugging pipe file
+  descriptors are not open"). `--cdp-launch` takes startup away from Playwright: the server spawns
+  the browser itself with a TCP debugging port and connects over CDP. Supporting flags:
+  `--cdp-launch-port` (default `9222`), `--cdp-launch-user-data-dir` (required; must be a dedicated
+  profile, one per port, in the launched browser's own path format; a relative path or a folder
+  directly in the root of a drive is refused), and repeatable `--cdp-launch-arg`. Also
+  configurable as `browser.cdpLaunch` and via `PLAYWRIGHT_MCP_CDP_LAUNCH*`. The browser starts
+  lazily on first use, an existing one on the port is reused, and it outlives the server. Proxy,
+  sandbox and `launchOptions.args` settings are translated into browser flags; `--user-data-dir` and
+  non-Chromium browsers are rejected rather than silently ignored. Options may be spread across the
+  command line, an `env` block and a config file — they are combined first and validated once. A
+  browser that starts but never becomes reachable is stopped rather than left running — by process
+  group locally, and for a Windows binary launched from WSL by matching its dedicated profile
+  directory Windows-side, since no signal crosses that boundary. Proxy settings are translated
+  including the `<-loopback>` bypass Playwright adds, and proxy credentials, which have no command
+  line equivalent, are rejected rather than silently dropped. Opt-in and inert by default: a Windows server still launches a Windows browser and a Linux server a Linux
+  one through Playwright's own launcher.
 - **iframe-piercing selectors** — opt-in `diveInIframes` (default off) on every selector-based tool
   (`browser_click`, `browser_type`, `browser_hover`, `browser_select_option`, `browser_drag`,
   element `browser_take_screenshot`, `browser_evaluate`, `browser_inspect_html`). When set, the

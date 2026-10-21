@@ -62,7 +62,9 @@ On top of [`tontoko/fast-playwright-mcp`](https://github.com/tontoko/fast-playwr
   - **Labeling `srcdoc` frames** (app convention, not tool-specific). A `srcdoc` iframe's URL is just `about:srcdoc`, so to make the path readable, set a standard **`title`** (recommended — it's the frame's accessible description) and/or **`name`** attribute on the `<iframe>` describing what it loads (e.g. `<iframe title="my-app: /events/123/galleries" name="app-main" srcdoc="…">`). Any app that does this gets self-describing frame paths for free.
 - **`browser_emulate_media` tool**. Emulate CSS media features via Playwright's `page.emulateMedia()`: `colorScheme` (`light` / `dark` / `no-preference`), `contrast`, `forcedColors`, `media` (`screen` / `print`), and `reducedMotion`. Pass `null` for a field to disable its emulation. Handy for verifying dark mode and print styles.
 - **Per-workspace profile isolation**. The persistent browser profile is isolated per workspace, with a lockfile pre-check, so concurrent sessions across different projects don't collide on a single shared profile (`profile in use` errors).
+- **Concurrent agents in one workspace**. A second server no longer fails on the busy profile: it moves to the next free one and says so in its first response. `--profile <name>` pins a persistent profile per agent, and `--isolated` remains the simplest option when the profile does not need to survive. See [Running several agents at once](#running-several-agents-at-once).
 - **`browser_find_elements` implicit ARIA roles**. Role searches resolve implicit ARIA roles via `getByRole`, so e.g. a bare `<button>` matches `role: button` without an explicit `role="button"` attribute.
+- **HTTP cache off by default**. The page's own requests always hit the network, so a rebuilt page is not masked by stale cached assets. Opt back into caching with `--enable-cache` / `network.cacheEnabled`. See [HTTP cache](#http-cache) for the engine differences and what the default does not cover.
 
 ### Requirements
 - Node.js 18 or newer
@@ -221,50 +223,87 @@ Playwright MCP server supports following arguments. They can be provided in the 
 
 ```
 > npx github:AndrewKirkovski/fast-playwright-mcp --help
-  --allowed-origins <origins>  semicolon-separated list of origins to allow the
-                               browser to request. Default is to allow all.
-  --blocked-origins <origins>  semicolon-separated list of origins to block the
-                               browser from requesting. Blocklist is evaluated
-                               before allowlist. If used without the allowlist,
-                               requests not matching the blocklist are still
-                               allowed.
-  --block-service-workers      block service workers
-  --browser <browser>          browser or chrome channel to use, possible
-                               values: chrome, firefox, webkit, msedge.
-  --caps <caps>                comma-separated list of additional capabilities
-                               to enable, possible values: vision, pdf, storage,
-                               testing, network, config, devtools.
-  --cdp-endpoint <endpoint>    CDP endpoint to connect to.
-  --config <path>              path to the configuration file.
-  --device <device>            device to emulate, for example: "iPhone 15"
-  --executable-path <path>     path to the browser executable.
-  --headless                   run browser in headless mode, headed by default
-  --host <host>                host to bind server to. Default is localhost. Use
-                               0.0.0.0 to bind to all interfaces.
-  --ignore-https-errors        ignore https errors
-  --isolated                   keep the browser profile in memory, do not save
-                               it to disk.
-  --image-responses <mode>     whether to send image responses to the client.
-                               Can be "allow" or "omit", Defaults to "allow".
-  --no-sandbox                 disable the sandbox for all process types that
-                               are normally sandboxed.
-  --output-dir <path>          path to the directory for output files.
-  --port <port>                port to listen on for SSE transport.
-  --proxy-bypass <bypass>      comma-separated domains to bypass proxy, for
-                               example ".com,chromium.org,.domain.com"
-  --proxy-server <proxy>       specify proxy server, for example
-                               "http://myproxy:3128" or "socks5://myproxy:8080"
-  --save-session               Whether to save the Playwright MCP session into
-                               the output directory.
-  --save-trace                 Whether to save the Playwright Trace of the
-                               session into the output directory.
-  --storage-state <path>       path to the storage state file for isolated
-                               sessions.
-  --user-agent <ua string>     specify user agent string
-  --user-data-dir <path>       path to the user data directory. If not
-                               specified, a temporary directory will be created.
-  --viewport-size <size>       specify browser viewport size in pixels, for
-                               example "1280, 720"
+  --allowed-origins <origins>        semicolon-separated list of origins to
+                                     allow the browser to request. Default is to
+                                     allow all.
+  --blocked-origins <origins>        semicolon-separated list of origins to
+                                     block the browser from requesting.
+                                     Blocklist is evaluated before allowlist. If
+                                     used without the allowlist, requests not
+                                     matching the blocklist are still allowed.
+  --block-service-workers            block service workers
+  --browser <browser>                browser or chrome channel to use, possible
+                                     values: chrome, firefox, webkit, msedge.
+  --caps <caps>                      comma-separated list of additional
+                                     capabilities to enable, possible values:
+                                     vision, pdf, storage, testing, network,
+                                     config, devtools.
+  --cdp-endpoint <endpoint>          CDP endpoint to connect to.
+  --cdp-launch                       launch the browser given by
+                                     --executable-path with a CDP debugging port
+                                     and connect over CDP, instead of letting
+                                     Playwright own the browser process. Needed
+                                     to drive a Windows browser from a server
+                                     running inside WSL, where Playwright's pipe
+                                     transport cannot cross the interop
+                                     boundary. Requires --executable-path and
+                                     --cdp-launch-user-data-dir.
+  --cdp-launch-arg <arg>             extra flag to pass to the browser launched
+                                     by --cdp-launch. Repeat for multiple flags.
+  --cdp-launch-port <port>           port the browser launched by --cdp-launch
+                                     opens its CDP endpoint on. Default is 9222.
+                                     A browser already listening there is
+                                     reused.
+  --cdp-launch-user-data-dir <path>  dedicated profile directory for the browser
+                                     launched by --cdp-launch, in a form that
+                                     browser understands (a Windows path such as
+                                     C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222
+                                     when launching a Windows browser from WSL).
+                                     Use one directory per port, below the root
+                                     of a drive, and reuse it.
+  --config <path>                    path to the configuration file.
+  --device <device>                  device to emulate, for example: "iPhone 15"
+  --enable-cache                     enable the browser HTTP cache. Disabled by
+                                     default so a page's own requests always hit
+                                     the network.
+  --executable-path <path>           path to the browser executable.
+  --headless                         run browser in headless mode, headed by
+                                     default
+  --host <host>                      host to bind server to. Default is
+                                     localhost. Use 0.0.0.0 to bind to all
+                                     interfaces.
+  --ignore-https-errors              ignore https errors
+  --isolated                         keep the browser profile in memory, do not
+                                     save it to disk.
+  --image-responses <mode>           whether to send image responses to the
+                                     client. Can be "allow" or "omit", Defaults
+                                     to "allow".
+  --no-sandbox                       disable the sandbox for all process types
+                                     that are normally sandboxed.
+  --output-dir <path>                path to the directory for output files.
+  --port <port>                      port to listen on for SSE transport.
+  --profile <name>                   name of the persistent profile to use in
+                                     this workspace. Give each concurrent agent
+                                     its own name; without it, a server whose
+                                     profile is in use falls back to the next
+                                     free one.
+  --proxy-bypass <bypass>            comma-separated domains to bypass proxy,
+                                     for example ".com,chromium.org,.domain.com"
+  --proxy-server <proxy>             specify proxy server, for example
+                                     "http://myproxy:3128" or
+                                     "socks5://myproxy:8080"
+  --save-session                     Whether to save the Playwright MCP session
+                                     into the output directory.
+  --save-trace                       Whether to save the Playwright Trace of the
+                                     session into the output directory.
+  --storage-state <path>             path to the storage state file for isolated
+                                     sessions.
+  --user-agent <ua string>           specify user agent string
+  --user-data-dir <path>             path to the user data directory. If not
+                                     specified, a temporary directory will be
+                                     created.
+  --viewport-size <size>             specify browser viewport size in pixels,
+                                     for example "1280, 720"
 ```
 
 <!--- End of options generated section -->
@@ -289,6 +328,8 @@ All the logged in information will be stored in the persistent profile, you can 
 # Linux
 ~/.cache/ms-playwright/mcp-{channel}-{workspace-hash}
 ```
+
+`--profile <name>` appends `-{name}.{hash}` (the hash keeps distinct names apart even when they clean to the same text), and a server that fell back because the profile was busy appends `--{n}` (see [Running several agents at once](#running-several-agents-at-once)). Those extra directories are created on demand and never removed, so clear them too if you are wiping profile state.
 
 **Isolated**
 
@@ -316,6 +357,117 @@ state [here](https://playwright.dev/docs/auth).
 
 The Playwright MCP Chrome Extension allows you to connect to existing browser tabs and leverage your logged-in sessions and browser state. See [extension/README.md](extension/README.md) for installation and setup instructions.
 
+### Driving a Windows browser from WSL (`--cdp-launch`)
+
+A server running inside WSL cannot launch a Windows browser the normal way. Playwright always starts Chromium with `--remote-debugging-pipe` and drives it over inherited file descriptors 3 and 4, and those descriptors do not survive the WSL → Windows interop boundary. Point `--executable-path` at `chrome.exe` from WSL and the process starts, then immediately dies with:
+
+```
+[ERROR:chrome_main_delegate.cc] Remote debugging pipe file descriptors are not open.
+```
+
+`--cdp-launch` takes browser startup away from Playwright: the server spawns the browser itself with a TCP debugging port — which does cross the boundary — and connects over CDP.
+
+```js
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "node",
+      "args": [
+        "/path/to/fast-playwright-mcp/cli.js",
+        "--cdp-launch",
+        "--executable-path", "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+        "--cdp-launch-user-data-dir", "C:\\Users\\you\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222"
+      ]
+    }
+  }
+}
+```
+
+This mode is entirely opt-in. Without the flag nothing changes: a Windows server keeps launching a Windows browser and a Linux server a Linux one, both through Playwright's own launcher.
+
+**Requirements**
+
+- **WSL mirrored networking**, so WSL can reach a port the Windows side is listening on. It is the default on recent Windows 11 builds; otherwise add `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`. To check, start Chrome on Windows with `--remote-debugging-port=9222` and run `curl http://127.0.0.1:9222/json/version` from WSL.
+- **A Chromium-family browser.** Firefox and WebKit do not speak CDP, and the flag is rejected for them.
+- **A dedicated profile directory**, given in a form the launched browser understands — a Windows path such as `C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222` when launching a Windows browser from WSL. This is required rather than optional: launching Chrome against a profile that is already open makes the new invocation hand off to the running instance and exit, so the debugging port never opens. Your everyday Chrome profile cannot be used. Sign in once inside the dedicated profile and it keeps those logins like any other persistent profile.
+  - **One directory per port.** Name it after the port, as above, and reuse it on every run instead of creating a new one: Chrome fills a profile folder with cache and settings, and nothing deletes it for you.
+  - **Write the full path out.** It must be absolute. `%LOCALAPPDATA%` and `~` are not expanded, and a relative path is refused. A folder directly in the root of a drive, such as `C:\cdp-profile`, is refused too, because that is where stray profile folders pile up.
+
+**Behaviour**
+
+- The browser starts lazily, on the first tool call that needs it — not when the server starts — so no window appears just because your editor launched the MCP server.
+- A browser already listening on the port is adopted as-is. That is what lets the browser survive a server restart, and lets several servers share one browser.
+- The browser is left running when the server exits, for the same reason. Close it yourself when you are done with it.
+- Like `--cdp-endpoint`, this attaches to the browser's existing context, so connected clients share tabs. Use one client per server, or add `--isolated` for a fresh context per session.
+- **A browser already on the port is adopted whatever its profile.** The port, not the profile directory, is what identifies a browser here — so a second server pointed at the same port joins the first one's browser and silently ignores its own `--cdp-launch-user-data-dir`. Give each agent its own port as well as its own profile, and keep your everyday Chrome off the port if you run it with `--remote-debugging-port`.
+- `--proxy-server`, `--proxy-bypass`, `--no-sandbox` and `launchOptions.args` are translated into browser flags and do reach the spawned browser. `channel` does not — the binary comes from `--executable-path`. Proxy *credentials* are rejected rather than dropped: Chrome has no command line for them and Playwright can only answer the `407` for a browser it launched itself. Anything else, pass with `--cdp-launch-arg`.
+- A browser that starts but never becomes reachable is stopped rather than left running. Signals cannot do this across the WSL boundary — the Linux process is only a stub, and even `SIGKILL` leaves the Windows process tree running — so for a Windows binary the server matches the browser on the profile directory it gave it and stops it Windows-side via PowerShell. The match is on the whole argument, not a prefix, so a server using `C:\Users\you\agent-1` will not touch one using `C:\Users\you\agent-1-extra`. That is why the profile directory must be dedicated: it is the handle used to identify our own browser and nobody else's. If the cleanup cannot be confirmed, the error says so and names the directory.
+- `--headless` is honoured, but only when you ask for it. The usual headless default is derived from the *local* `DISPLAY`, which says nothing about a browser running on the other side of a platform boundary, so it is not applied here — a WSL session without `DISPLAY` still gets a visible Windows browser.
+- `--user-data-dir` is rejected: it configures Playwright's persistent profile, which this mode does not use. `--cdp-launch-user-data-dir` is the one that applies.
+- Device emulation (`--device`) is not supported, matching `--cdp-endpoint`.
+- Options may be split across the command line, an `env` block and a config file; they are combined first and checked once, so putting the executable path in `env` and the flags in `args` works.
+
+**Options**
+
+| Flag | Environment variable | Meaning |
+| --- | --- | --- |
+| `--cdp-launch` | `PLAYWRIGHT_MCP_CDP_LAUNCH` | Enable the mode. |
+| `--cdp-launch-port <port>` | `PLAYWRIGHT_MCP_CDP_LAUNCH_PORT` | Debugging port. Defaults to `9222`. A browser already listening there is reused. |
+| `--cdp-launch-user-data-dir <path>` | `PLAYWRIGHT_MCP_CDP_LAUNCH_USER_DATA_DIR` | Dedicated profile directory, in the launched browser's path format. Required. Absolute, not in the root of a drive, one per port. |
+| `--cdp-launch-arg <arg>` | — | Extra browser flag. Repeat for several. |
+
+In a config file the `browser.cdpLaunch` block's presence is the switch — there is no flag to pass. Set `enabled: false` inside it to keep the settings without using them.
+
+Running several agents against separate Windows browsers means giving each its own port *and* its own profile directory, since one profile cannot back two browsers:
+
+```
+--cdp-launch --cdp-launch-port 9222 --cdp-launch-user-data-dir C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222
+--cdp-launch --cdp-launch-port 9223 --cdp-launch-user-data-dir C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9223
+```
+
+Set `DEBUG=pw:mcp:cdp-launch` to see the spawn command line and the browser version the server connected to.
+
+### Running several agents at once
+
+A persistent profile can only be held by one browser at a time, and by default every server in a workspace derives the same one. That is fine for a single agent and gets in the way of several.
+
+**Use `--isolated` for multi-agent work.** Each server gets a throwaway profile, so there is nothing to contend for. Nobody has to coordinate, and it is the cheapest option — you just start every run logged out.
+
+```js
+"args": ["github:AndrewKirkovski/fast-playwright-mcp", "--isolated"]
+```
+
+If the agents need a profile that survives — a login you do once and reuse — give each one its own name instead:
+
+```js
+"args": ["github:AndrewKirkovski/fast-playwright-mcp", "--profile", "agent-1"]
+```
+
+`--profile <name>` keeps a separate persistent profile per name within the workspace, so `agent-1` always comes back to its own cookies and logins.
+
+Without either flag, a second server does not fail: it moves to the next free numbered profile and says so in its first tool response, along with what to pass to avoid the shuffle. The profile it lands on can differ between runs, so don't rely on it holding a particular login. A profile you named explicitly — through `--profile` or `--user-data-dir` — is never swapped out from under you; if it is already in use, that is an error, because silently handing you a different profile would lose the state you asked for.
+
+Agents mostly do not share tabs: when the server launches the browser itself, each MCP client connection gets its own browser context even against one shared `--port` server, so "give each agent a tab" only applies within a single agent's session. What they do share there, with `--isolated`, is one browser process across all connected clients. The exceptions are the modes that attach to a browser the server does not exclusively own — `--cdp-endpoint` without `--isolated`, `--cdp-launch` without `--isolated`, and `--extension`. Those adopt the browser's existing context, so every connected client really is driving the same tabs, and the first one to close its last tab closes the browser for the others. Use one client per server in those modes.
+
+Servers settle this between themselves before any browser starts, by claiming the directory — so it works the same on every engine, and two servers launched in the same instant still get different profiles. A browser *you* started outside the server is spotted separately, from the lock the engine itself keeps on a profile in use: Chromium's ProcessSingleton lock, Firefox's `parent.lock`. WebKit keeps no such lock, so a WebKit profile you are using yourself is not visible to the server — point it somewhere else with `--profile <name>` or `--user-data-dir`.
+
+### HTTP cache
+
+**The browser HTTP cache is disabled by default**, so the requests a page makes go to the network every time. A warm cache makes re-navigations serve stale assets, which hides rebuilds and makes the agent reason about an outdated page.
+
+Turn caching back on for a whole session with `--enable-cache`, the `PLAYWRIGHT_MCP_CACHE_ENABLED=true` environment variable, or `network.cacheEnabled: true` in the config file. On Chromium with `--caps=network` enabled, `browser_cache_set` also toggles it at runtime and `browser_network_reset` restores the configured default.
+
+On Chromium this uses CDP `Network.setCacheDisabled`, the mechanism behind the DevTools "Disable cache" checkbox, applied to the page's own CDP session. Firefox has no CDP equivalent, so it sends `Cache-Control: no-cache, no-store, max-age=0` and `Pragma: no-cache` on every request instead; headers you set in `contextOptions.extraHTTPHeaders` take precedence. **WebKit has no working equivalent** — it serves subresources from its own cache without consulting the network layer, so those headers change nothing there and are not sent; on WebKit this setting does nothing.
+
+Caveats:
+
+- The `--extension` bridge cannot open the CDP session the Chromium path needs, so the default does not apply to browsers driven through it.
+- Pages the browser opens by itself (`window.open`, `target="_blank"`) are attached to shortly after they start loading, so anything they load before that lands can still come from cache.
+- On Chromium the cache state rides on the page's own CDP session, so anything with a CDP target of its own does not get it — cross-origin iframes and web workers, for instance. Requests the page itself makes, including same-origin frames, are covered.
+- On Firefox the fallback headers go out with every request, so the origin server sees them. If you are measuring CDN or cache behaviour there, start with `--enable-cache`.
+- `--cdp-endpoint` without `--isolated` adopts the tabs the browser already has open, so the default applies to those too, for as long as the server stays attached.
+- A browser context supplied through the library API (`createConnection`'s context getter) is left alone, because setting headers on it would replace ones the caller may have set. On Firefox the cache default therefore does not apply to it. Other connection modes that build a context without `contextOptions` — `browser.remoteEndpoint` — still get the fallback headers re-asserted, though every other context option is lost there.
+
 ### Configuration file
 
 The Playwright MCP server can be configured using a JSON configuration file. You can specify the configuration file
@@ -341,6 +493,11 @@ npx github:AndrewKirkovski/fast-playwright-mcp --config path/to/config.json
     // Path to user data directory for browser profile persistence
     userDataDir?: string;
 
+    // Name of the persistent profile to use within this workspace. Give each concurrent
+    // agent its own name; without it, a server whose profile is in use falls back to the
+    // next free one. Ignored when userDataDir is set.
+    profile?: string;
+
     // Browser launch options (see Playwright docs)
     // @see https://playwright.dev/docs/api/class-browsertype#browser-type-launch
     launchOptions?: {
@@ -359,6 +516,18 @@ npx github:AndrewKirkovski/fast-playwright-mcp --config path/to/config.json
 
     // CDP endpoint for connecting to existing browser
     cdpEndpoint?: string;
+
+    // Launch the browser binary directly with a CDP debugging port instead of
+    // letting Playwright own the process. Needed to drive a Windows browser
+    // from a server running inside WSL.
+    // @see #driving-a-windows-browser-from-wsl---cdp-launch
+    cdpLaunch?: {
+      enabled?: boolean;      // Defaults to true when the block is present
+      port?: number;          // Debugging port (default: 9222)
+      userDataDir?: string;   // Dedicated profile dir, in the browser's path format
+      args?: string[];        // Extra browser flags
+      headless?: boolean;     // No default; unlike launchOptions.headless
+    };
 
     // Remote Playwright server endpoint
     remoteEndpoint?: string;
@@ -397,6 +566,9 @@ npx github:AndrewKirkovski/fast-playwright-mcp --config path/to/config.json
 
     // List of origins to block the browser to request. Origins matching both `allowedOrigins` and `blockedOrigins` will be blocked.
     blockedOrigins?: string[];
+
+    // Whether the browser HTTP cache is enabled. Defaults to false; see the HTTP cache section for the engine differences.
+    cacheEnabled?: boolean;
   };
  
   /**
@@ -1175,7 +1347,7 @@ http.createServer(async (req, res) => {
 
 - **browser_cache_set**
   - Title: Toggle HTTP cache
-  - Description: Enable or disable the browser HTTP cache, like DevTools "Disable cache". Chromium-only (Chrome/Edge) — uses CDP; not registered on Firefox/WebKit. Applies to all tabs and persists across navigations and new tabs. Independent of offline mode — do not combine with browser_network_state_set offline (toggling offline while a cache/throttle override is active can wedge requests); use browser_network_reset to clear.
+  - Description: Enable or disable the browser HTTP cache, like DevTools "Disable cache". The cache is off unless the server was started with --enable-cache or network.cacheEnabled, so pass enabled: true to opt into caching until you toggle it back or reset. Chromium-only (Chrome/Edge) — uses CDP; not registered on Firefox/WebKit. Applies to all tabs and persists across navigations and new tabs. Safe to combine with browser_network_state_set offline unless a throttle is also active, since throttling owns the same CDP network emulation. Use browser_network_reset to go back to the session default.
   - Parameters:
     - `enabled` (boolean): true: normal caching. false: disable the cache so every request hits the network.
   - Read-only: **false**
@@ -1184,7 +1356,7 @@ http.createServer(async (req, res) => {
 
 - **browser_network_reset**
   - Title: Reset network customizations
-  - Description: Clear all network customizations in one call: remove every route, re-enable the HTTP cache, clear throttling, and go back online. Useful because cache/throttle/offline otherwise persist across navigations.
+  - Description: Clear all network customizations in one call: remove every route, go back online, and on Chromium restore the configured HTTP cache default (disabled unless --enable-cache) and clear throttling. Useful because routes, cache, throttle and offline otherwise persist across navigations.
   - Parameters: None
   - Read-only: **false**
 
@@ -1227,7 +1399,7 @@ http.createServer(async (req, res) => {
 
 - **browser_throttle**
   - Title: Throttle network
-  - Description: Emulate slow/limited network via CDP (bandwidth + latency). Chromium-only (Chrome/Edge); not registered on Firefox/WebKit. Pass a preset (use "none" to clear) OR custom downloadKbps/uploadKbps/latencyMs. Applies to all tabs and persists across navigations and new tabs. Independent of offline mode — do not combine with browser_network_state_set offline (toggling offline while throttling is active can wedge requests); use browser_network_reset to clear.
+  - Description: Emulate slow/limited network via CDP (bandwidth + latency). Chromium-only (Chrome/Edge); not registered on Firefox/WebKit. Pass a preset (use "none" to clear) OR custom downloadKbps/uploadKbps/latencyMs. Applies to all tabs and persists across navigations and new tabs. Do not combine with browser_network_state_set offline: throttling owns the same CDP network emulation, so the next navigation puts the page back online. Clear the throttle first, or use browser_network_reset.
   - Parameters:
     - `preset` (string, optional): Profile: "none" clears throttling; otherwise an approximate mobile profile. Ignores custom fields when set.
     - `downloadKbps` (number, optional): Custom download cap in kilobits/sec (omit for unlimited)
