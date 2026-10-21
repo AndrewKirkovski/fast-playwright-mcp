@@ -774,6 +774,9 @@ export class Context {
     );
     if (this._offline) {
       await browserContext.setOffline(true);
+      // A context's earlier offline state cannot be read, so the undo puts it
+      // online, which is how one starts. A caller who hands over a context that
+      // is already offline loses that if this setup fails.
       undo.push(() => browserContext.setOffline(false));
     }
     if (this.sessionLog) {
