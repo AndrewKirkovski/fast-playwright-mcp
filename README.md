@@ -406,6 +406,7 @@ This mode is entirely opt-in. Without the flag nothing changes: a Windows server
 - `--headless` is honoured, but only when you ask for it. The usual headless default is derived from the *local* `DISPLAY`, which says nothing about a browser running on the other side of a platform boundary, so it is not applied here — a WSL session without `DISPLAY` still gets a visible Windows browser.
 - `--user-data-dir` is rejected: it configures Playwright's persistent profile, which this mode does not use. `--cdp-launch-user-data-dir` is the one that applies.
 - Device emulation (`--device`) is not supported, matching `--cdp-endpoint`.
+- Settings that configure a browser context Playwright creates are rejected too, because this mode attaches to the context the browser already has: `--storage-state`, `--user-agent`, `--viewport-size`, `--ignore-https-errors`, `--block-service-workers`, `--profile`, and the same settings in a config file's `contextOptions`. Without the check they would be ignored and the browser would start without them, for example logged out. `--isolated` still works. Sign in once inside the dedicated profile instead of using `--storage-state`.
 - Options may be split across the command line, an `env` block and a config file; they are combined first and checked once, so putting the executable path in `env` and the flags in `args` works.
 
 **Options**

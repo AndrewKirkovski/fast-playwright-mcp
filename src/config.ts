@@ -48,6 +48,20 @@ const WINDOWS_ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
 /** How WSL shows a Windows drive: `/mnt/c`, `/mnt/c/Users/me`. */
 const WSL_DRIVE_PATH = /^\/mnt\/([A-Za-z])(?:\/(.*))?$/;
 const WINDOWS_EXECUTABLE = /\.exe$/i;
+/** What each browser context setting is called on the command line, for the
+ *  error about settings --cdp-launch cannot apply. A setting from a config file
+ *  that has no flag is named by its place in the file. */
+const CONTEXT_SETTING_FLAGS: Partial<Record<string, string>> = {
+  storageState: '--storage-state',
+  userAgent: '--user-agent or --device',
+  viewport: '--viewport-size or --device',
+  ignoreHTTPSErrors: '--ignore-https-errors',
+  serviceWorkers: '--block-service-workers',
+  deviceScaleFactor: '--device',
+  isMobile: '--device',
+  hasTouch: '--device',
+  defaultBrowserType: '--device',
+};
 
 const defaultConfig: FullConfig = {
   browser: {
@@ -189,6 +203,29 @@ function validateCdpLaunchUserDataDir(
 }
 
 /**
+ * Settings the merged config carries that --cdp-launch cannot apply. It attaches
+ * to the context the browser already has, or makes a bare one with --isolated,
+ * so nothing that configures a context Playwright creates (`contextOptions`) or
+ * picks a Playwright-managed profile (`profile`) takes effect. Naming them is
+ * better than starting a logged-out browser that was meant to be logged in.
+ */
+function settingsIgnoredByCdpLaunch(config: FullConfig): string[] {
+  const { profile, contextOptions } = config.browser;
+  const names = new Set<string>();
+  if (profile) {
+    names.add('--profile');
+  }
+  for (const [key, value] of Object.entries(contextOptions)) {
+    // The default `viewport: null` is the absence of a setting.
+    const isDefault = value === undefined || (key === 'viewport' && !value);
+    if (!isDefault) {
+      names.add(CONTEXT_SETTING_FLAGS[key] ?? `browser.contextOptions.${key}`);
+    }
+  }
+  return [...names];
+}
+
+/**
  * Read a WSL mount path as the Windows path it stands for: `/mnt/c/Users/me`
  * is `C:\Users\me`. Someone starting `chrome.exe` from WSL writes both the
  * executable and the profile folder as `/mnt/c/...`, and Windows would read
@@ -283,6 +320,14 @@ function validateCdpLaunchConfig(config: FullConfig): void {
       'Proxy credentials are not supported with --cdp-launch: the browser is launched ' +
         'directly and there is no command line for them. Use a proxy that does not ' +
         'require authentication, or drop --cdp-launch.'
+    );
+  }
+  const ignored = settingsIgnoredByCdpLaunch(config);
+  if (ignored.length > 0) {
+    throw new Error(
+      'These settings have no effect with --cdp-launch, which attaches to the context ' +
+        `the browser already has instead of creating one: ${ignored.join(', ')}. ` +
+        'Remove them, or drop --cdp-launch.'
     );
   }
   cdpLaunch.port = validateCdpLaunchPort(cdpLaunch.port);

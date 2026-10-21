@@ -644,6 +644,55 @@ test.describe('cdp-launch configuration', () => {
     ).rejects.toThrow(USER_DATA_DIR_CONFLICT);
   });
 
+  test('refuses settings that the attached context would silently ignore', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    // --cdp-launch attaches to the context the browser already has, so none of
+    // these can take effect; each used to start a browser without them and say
+    // nothing (a --storage-state login, for one, was simply missing).
+    const cases: [Record<string, unknown>, string][] = [
+      [{ storageState: 'auth.json' }, '--storage-state'],
+      [{ userAgent: 'Agent/1.0' }, '--user-agent'],
+      [{ viewportSize: '800,600' }, '--viewport-size'],
+      [{ ignoreHttpsErrors: true }, '--ignore-https-errors'],
+      [{ blockServiceWorkers: true }, '--block-service-workers'],
+      [{ profile: 'agent-1' }, '--profile'],
+    ];
+    await Promise.all(
+      cases.map(([options, flag]) =>
+        expect(
+          resolveCLIConfig({ ...validOptions, ...options })
+        ).rejects.toThrow(flag)
+      )
+    );
+  });
+
+  test('names a --device that arrives from a different source', async () => {
+    // The check on the command line alone cannot see an environment variable,
+    // so the merged config has to catch the device settings that it brings.
+    await expect(
+      resolveWithEnv({ PLAYWRIGHT_MCP_DEVICE: 'iPhone 15' }, validOptions)
+    ).rejects.toThrow('--device');
+  });
+
+  test('names a context setting from a config file by its place in the file', async () => {
+    const { resolveConfig } = await import('../lib/config.js');
+    expect(() =>
+      resolveConfig({
+        browser: {
+          launchOptions: { executablePath: '/mnt/c/chrome.exe' },
+          contextOptions: { locale: 'de-DE' },
+          cdpLaunch: { userDataDir: 'C:\\Users\\tester\\p' },
+        },
+      })
+    ).toThrow('browser.contextOptions.locale');
+  });
+
+  test('still accepts --isolated, which attaches to a bare new context', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    const config = await resolveCLIConfig({ ...validOptions, isolated: true });
+    expect(config.browser.cdpLaunch?.enabled).toBe(true);
+  });
+
   test('refuses proxy credentials it has no way to deliver', async () => {
     const { resolveConfig } = await import('../lib/config.js');
 
