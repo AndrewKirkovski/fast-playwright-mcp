@@ -669,9 +669,14 @@ test.describe('cdp-launch configuration', () => {
   test('names a --device that arrives from a different source', async () => {
     // The check on the command line alone cannot see an environment variable,
     // so the merged config has to catch the device settings that it brings.
-    await expect(
-      resolveWithEnv({ PLAYWRIGHT_MCP_DEVICE: 'iPhone 15' }, validOptions)
-    ).rejects.toThrow('--device');
+    const error = await resolveWithEnv(
+      { PLAYWRIGHT_MCP_DEVICE: 'iPhone 15' },
+      validOptions
+    ).catch((e: unknown) => String(e));
+    expect(error).toContain('--device');
+    // Every setting a device brings is named by the flag that brought it, not
+    // by its place in the config.
+    expect(error).not.toContain('browser.contextOptions');
   });
 
   test('names a context setting from a config file by its place in the file', async () => {

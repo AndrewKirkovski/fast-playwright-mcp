@@ -57,6 +57,7 @@ const CONTEXT_SETTING_FLAGS: Partial<Record<string, string>> = {
   viewport: '--viewport-size or --device',
   ignoreHTTPSErrors: '--ignore-https-errors',
   serviceWorkers: '--block-service-workers',
+  screen: '--device',
   deviceScaleFactor: '--device',
   isMobile: '--device',
   hasTouch: '--device',
@@ -326,7 +327,8 @@ function validateCdpLaunchConfig(config: FullConfig): void {
   if (ignored.length > 0) {
     throw new Error(
       'These settings have no effect with --cdp-launch, which attaches to the context ' +
-        `the browser already has instead of creating one: ${ignored.join(', ')}. ` +
+        'the browser already has (or makes a bare one with --isolated) instead of ' +
+        `creating one with them: ${ignored.join(', ')}. ` +
         'Remove them, or drop --cdp-launch.'
     );
   }
