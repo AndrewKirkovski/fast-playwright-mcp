@@ -44,6 +44,23 @@ export type NetworkConditions = {
 /** Factory name of a context supplied by an embedder through createConnection;
  *  see SimpleBrowserContextFactory in index.ts. */
 const CALLER_SUPPLIED_FACTORY = 'custom';
+
+/** Takes back one change that setup made to a browser context. */
+type Undo = () => Promise<void>;
+
+/** Wait for every promise to settle before failing with the first rejection.
+ *  `Promise.all` fails at once while the rest are still running, so a rollback
+ *  after it would miss whatever they went on to register. */
+async function settleAll(promises: Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      throw result.reason instanceof Error
+        ? result.reason
+        : new Error(String(result.reason));
+    }
+  }
+}
 // Top-level regex literals (Biome: declare regex at top level).
 const REGEX_SPECIAL_CHARS = /[.+?^${}()|[\]\\]/g;
 const GLOB_STAR = /\*/g;
@@ -653,21 +670,33 @@ export class Context {
       this._cacheHeadersApplied = true;
     }
   }
-  private async _setupRequestInterception(context: playwright.BrowserContext) {
+  private async _setupRequestInterception(
+    context: playwright.BrowserContext,
+    undo: Undo[]
+  ) {
+    // Each route is registered with the pattern and handler that unroute needs
+    // to take it away again.
+    const addRoute = async (
+      pattern: string,
+      handler: RouteEntry['handler']
+    ) => {
+      await context.route(pattern, handler);
+      undo.push(() => context.unroute(pattern, handler));
+    };
+    const block = (route: playwright.Route) => route.abort('blockedbyclient');
+    const allow = (route: playwright.Route) => route.continue();
     if (this.config.network?.allowedOrigins?.length) {
-      await context.route('**', (route) => route.abort('blockedbyclient'));
-      await Promise.all(
+      await addRoute('**', block);
+      await settleAll(
         this.config.network.allowedOrigins.map((origin) =>
-          context.route(`*://${origin}/**`, (route) => route.continue())
+          addRoute(`*://${origin}/**`, allow)
         )
       );
     }
     if (this.config.network?.blockedOrigins?.length) {
-      await Promise.all(
+      await settleAll(
         this.config.network.blockedOrigins.map((origin) =>
-          context.route(`*://${origin}/**`, (route) =>
-            route.abort('blockedbyclient')
-          )
+          addRoute(`*://${origin}/**`, block)
         )
       );
     }
@@ -696,16 +725,20 @@ export class Context {
       { ...this._clientInfo, preferredUserDataDir: this._userDataDir },
       this._abortController.signal
     );
+    const undo: Undo[] = [];
     try {
-      await this._prepareBrowserContext(result);
+      await this._prepareBrowserContext(result, undo);
     } catch (error) {
       // The browser is already running and, for a persistent profile, its folder
       // is claimed; this handle is the only way to give both back. Dropping it
       // would leak a browser per failed call and make the retry find its own
       // profile "in use" and move to a numbered one. A context the caller
       // supplied is theirs: it may be shared or already in use, so a setup error
-      // is not a reason to close it, and it was left alone before this existed.
-      if (this._browserContextFactory.name !== CALLER_SUPPLIED_FACTORY) {
+      // is not a reason to close it. It is given back as it was found instead,
+      // without the routes and offline state that setup had added so far.
+      if (this._browserContextFactory.name === CALLER_SUPPLIED_FACTORY) {
+        await Promise.all(undo.map((step) => step().catch(logUnhandledError)));
+      } else {
         await result.close().catch(logUnhandledError);
       }
       throw error;
@@ -717,30 +750,35 @@ export class Context {
    *  that can throw has run, so a failed attempt leaves nothing behind: the retry
    *  asks for the same profile as before and gets its notice again, rather than
    *  skipping a notice that was never delivered. */
-  private async _prepareBrowserContext({
-    browserContext,
-    notice,
-    userDataDir,
-  }: Awaited<
-    ReturnType<BrowserContextFactory['createContext']>
-  >): Promise<void> {
+  private async _prepareBrowserContext(
+    {
+      browserContext,
+      notice,
+      userDataDir,
+    }: Awaited<ReturnType<BrowserContextFactory['createContext']>>,
+    undo: Undo[]
+  ): Promise<void> {
     // A caller-supplied context (createConnection's contextGetter) can be running
     // an engine the config knows nothing about; fall back to the configured name
     // for the contexts that report no browser.
     const browserName = browserContext.browser()?.browserType().name();
     await this._applyCacheHeaderFallback(browserContext);
-    await this._setupRequestInterception(browserContext);
+    await this._setupRequestInterception(browserContext, undo);
     // Re-apply user routes and offline state so they survive a tab-close ->
     // lazy-recreate cycle (the browser context is rebuilt, but Context persists).
-    await Promise.all(
-      this._routes.map((entry) =>
-        browserContext.route(entry.pattern, entry.handler)
-      )
+    await settleAll(
+      this._routes.map(async (entry) => {
+        await browserContext.route(entry.pattern, entry.handler);
+        undo.push(() => browserContext.unroute(entry.pattern, entry.handler));
+      })
     );
     if (this._offline) {
       await browserContext.setOffline(true);
+      undo.push(() => browserContext.setOffline(false));
     }
     if (this.sessionLog) {
+      // Not taken back if a later step fails: the recorder is switched on through
+      // a private Playwright call, and there is no matching one to switch it off.
       await InputRecorder.create(this, browserContext);
     }
     if (this.config.saveTrace) {

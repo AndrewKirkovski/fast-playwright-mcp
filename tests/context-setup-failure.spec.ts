@@ -44,11 +44,24 @@ const TRACING_STEP: FailingStep = {
   config: { saveTrace: true },
 };
 
-type LaunchedBrowser = { browserContext: unknown; closeCalls: number };
+type LaunchedBrowser = {
+  browserContext: ReturnType<typeof createFakeBrowserContext>;
+  closeCalls: number;
+};
+
+type FakeRoute = { pattern: string; handler: unknown };
 
 /** A browser context with one live page. `failure` makes the chosen setup step
- *  reject; the other steps succeed. */
-function createFakeBrowserContext(step: SetupStep, failure: Error | undefined) {
+ *  reject; the other steps succeed. The route step lets `routeFailsAfter` routes
+ *  through before it fails. It keeps the routes that are registered and every
+ *  offline call, so a test can see what setup left on the context. */
+function createFakeBrowserContext(
+  step: SetupStep,
+  failure: Error | undefined,
+  routeFailsAfter = 0
+) {
+  const registered: FakeRoute[] = [];
+  const offlineCalls: boolean[] = [];
   const page = {
     on: () => page,
     mainFrame: () => ({}),
@@ -71,28 +84,58 @@ function createFakeBrowserContext(step: SetupStep, failure: Error | undefined) {
     // A non-Chromium engine keeps the Context off the CDP calls this fake does
     // not implement.
     browser: () => ({ browserType: () => ({ name: () => 'webkit' }) }),
-    route: () => failIf('route'),
-    unroute: () => Promise.resolve(),
-    setOffline: () => Promise.resolve(),
+    route: (pattern: string, handler: unknown) => {
+      if (step === 'route' && failure && registered.length >= routeFailsAfter) {
+        return Promise.reject(failure);
+      }
+      // A route is in place from the call, but the call settles a moment later,
+      // as it does for a real browser; a failure settles at once.
+      registered.push({ pattern, handler });
+      return new Promise<void>((resolve) => setTimeout(resolve, 5));
+    },
+    unroute: (pattern: string, handler: unknown) => {
+      const index = registered.findIndex(
+        (route) => route.pattern === pattern && route.handler === handler
+      );
+      if (index >= 0) {
+        registered.splice(index, 1);
+      }
+      return Promise.resolve();
+    },
+    setOffline: (offline: boolean) => {
+      offlineCalls.push(offline);
+      return Promise.resolve();
+    },
     tracing: {
       start: () => failIf('tracing'),
       stop: () => Promise.resolve(),
     },
+    registered,
+    offlineCalls,
   };
   return browserContext;
 }
 
 /** A Context over a factory whose first browser fails the chosen setup step
- *  (unless `setupFails` is off); later browsers set up cleanly. Every browser
- *  the factory hands out is recorded with the number of times its close handle
- *  ran, and so is the profile the Context asked for each time. */
+ *  (unless `setupFails` is off, or `failingLaunch` names a later browser); the
+ *  other browsers set up cleanly. Every browser the factory hands out is
+ *  recorded with the number of times its close handle ran, and so is the
+ *  profile the Context asked for each time. */
 function createContextWithFakeBrowsers(
   { step, config }: FailingStep,
   {
     closeFailure,
     setupFails = true,
     factoryName = 'persistent',
-  }: { closeFailure?: Error; setupFails?: boolean; factoryName?: string } = {}
+    failingLaunch = 0,
+    routeFailsAfter = 0,
+  }: {
+    closeFailure?: Error;
+    setupFails?: boolean;
+    factoryName?: string;
+    failingLaunch?: number;
+    routeFailsAfter?: number;
+  } = {}
 ) {
   const setupFailure = new Error(`${step} failed`);
   const launched: LaunchedBrowser[] = [];
@@ -103,10 +146,12 @@ function createContextWithFakeBrowsers(
     createContext: (clientInfo) => {
       requestedProfiles.push(clientInfo.preferredUserDataDir);
       const isFirst = launched.length === 0;
+      const fails = setupFails && launched.length === failingLaunch;
       const browser: LaunchedBrowser = {
         browserContext: createFakeBrowserContext(
           step,
-          isFirst && setupFails ? setupFailure : undefined
+          fails ? setupFailure : undefined,
+          routeFailsAfter
         ),
         closeCalls: 0,
       };
@@ -195,6 +240,58 @@ test('a context supplied by the caller is not closed when setup fails', async ()
   await expect(context.ensureBrowserContext()).rejects.toBe(setupFailure);
   expect(closeCounts(launched)).toEqual([0]);
   expect(context.tabs()).toEqual([]);
+});
+
+test('a caller-supplied context gets back the routes that setup added before it failed', async () => {
+  // The origin filter puts a block-everything route on first and then one route
+  // per allowed origin. If the second step fails and the first stays, every
+  // request from the caller's own context is blocked from then on.
+  const { context, setupFailure, launched } = createContextWithFakeBrowsers(
+    ROUTE_STEP,
+    { factoryName: 'custom', routeFailsAfter: 1 }
+  );
+
+  await expect(context.ensureBrowserContext()).rejects.toBe(setupFailure);
+  expect(launched.at(0)?.browserContext.registered).toEqual([]);
+  expect(closeCounts(launched)).toEqual([0]);
+});
+
+test('a caller-supplied context gets back the user routes and offline state that setup re-applied', async () => {
+  // Routes and offline mode survive a tab-close and lazy recreate, because the
+  // Context re-applies them to the new browser context. If that setup then
+  // fails, the caller's context must not be left offline or holding the routes.
+  const { context, setupFailure, launched } = createContextWithFakeBrowsers(
+    TRACING_STEP,
+    { factoryName: 'custom', failingLaunch: 1 }
+  );
+  await context.ensureBrowserContext();
+  await context.addRoute({
+    pattern: '**/api/**',
+    handler: () => Promise.resolve(),
+  });
+  await context.setOffline(true);
+  await context.closeBrowserContext();
+
+  await expect(context.ensureBrowserContext()).rejects.toBe(setupFailure);
+  const second = launched.at(1)?.browserContext;
+  expect(second?.registered).toEqual([]);
+  expect(second?.offlineCalls).toEqual([true, false]);
+});
+
+test('every route is settled before a failed setup is rolled back', async () => {
+  // With several allowed origins the route calls run side by side. Rolling back
+  // as soon as the first one rejects would miss a route registered a moment
+  // later, so the origin routes must all settle first.
+  const { context, setupFailure, launched } = createContextWithFakeBrowsers(
+    {
+      step: 'route',
+      config: { network: { allowedOrigins: ['a.test', 'b.test', 'c.test'] } },
+    },
+    { factoryName: 'custom', routeFailsAfter: 2 }
+  );
+
+  await expect(context.ensureBrowserContext()).rejects.toBe(setupFailure);
+  expect(launched.at(0)?.browserContext.registered).toEqual([]);
 });
 
 test('the browser is closed even when its trace cannot be stopped', async () => {
