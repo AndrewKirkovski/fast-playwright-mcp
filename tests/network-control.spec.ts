@@ -16,7 +16,10 @@
 
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { expect, test } from './fixtures.js';
-import { setServerContent } from './test-helpers.js';
+import {
+  setServerContent,
+  skipWhenBrowserNotInstalled,
+} from './test-helpers.js';
 import type { TestServer } from './testserver/index.js';
 
 test.skip(({ mcpMode }) => Boolean(mcpMode), 'MCP mode only');
@@ -616,11 +619,7 @@ test.describe(() => {
       name: 'browser_navigate',
       arguments: { url: `${server.PREFIX}cache-a` },
     });
-    // Skip the test if there's an error (browser not available)
-    if (navigated.isError) {
-      test.skip();
-      return;
-    }
+    skipWhenBrowserNotInstalled(navigated);
     await navigateOk(client, `${server.PREFIX}cache-b`);
 
     expect(hits()).toBe(2);
@@ -649,11 +648,7 @@ test.describe(() => {
       name: 'browser_navigate',
       arguments: { url: `${server.PREFIX}cache-a` },
     });
-    // Skip the test if there's an error (browser not available)
-    if (navigated.isError) {
-      test.skip();
-      return;
-    }
+    skipWhenBrowserNotInstalled(navigated);
     await navigateOk(client, `${server.PREFIX}cache-b`);
 
     expect(
@@ -681,11 +676,7 @@ test.describe(() => {
       name: 'browser_navigate',
       arguments: { url: `${server.PREFIX}cache-a` },
     });
-    // Skip the test if there's an error (browser not available)
-    if (navigated.isError) {
-      test.skip();
-      return;
-    }
+    skipWhenBrowserNotInstalled(navigated);
     await navigateOk(client, `${server.PREFIX}cache-b`);
 
     expect(hits()).toBe(1);

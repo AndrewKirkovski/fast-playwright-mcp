@@ -18,6 +18,7 @@ import fs from 'node:fs';
 
 import type { Config } from '../config.js';
 import { expect, test } from './fixtures.js';
+import { skipWhenBrowserNotInstalled } from './test-helpers.js';
 
 test('config user data dir', async ({ startClient, server }, testInfo) => {
   server.setContent(
@@ -181,11 +182,7 @@ test.describe('cache configuration', () => {
         arguments: { url: `${server.PREFIX}headers` },
       });
 
-      // Skip the test if there's an error (browser not available)
-      if (response.isError) {
-        test.skip();
-        return;
-      }
+      skipWhenBrowserNotInstalled(response);
 
       expect(cacheControl).toBe('no-cache, no-store, max-age=0');
     });

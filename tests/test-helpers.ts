@@ -20,7 +20,7 @@
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { expect } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import type { Page } from 'playwright';
 import { DiagnosticThresholds } from '../src/diagnostics/diagnostic-thresholds.js';
 import type { SearchCriteria } from '../src/diagnostics/element-discovery.js';
@@ -332,6 +332,25 @@ export async function navigateToUrl(
     name: 'browser_navigate',
     arguments: { url },
   });
+}
+
+const BROWSER_NOT_INSTALLED = /Executable doesn't exist/;
+
+/**
+ * Skip the test when a tool call failed only because the browser it needs is not
+ * installed on this machine, and fail on any other error. A bare
+ * `if (isError) test.skip()` also turns a real break in the code under test into
+ * a skipped, green run.
+ */
+export function skipWhenBrowserNotInstalled(response: CallToolResponse): void {
+  if (!response.isError) {
+    return;
+  }
+  const text = JSON.stringify(response.content);
+  if (BROWSER_NOT_INSTALLED.test(text)) {
+    test.skip(true, 'the browser is not installed');
+  }
+  expect(response.isError, text).toBeFalsy();
 }
 
 /**
