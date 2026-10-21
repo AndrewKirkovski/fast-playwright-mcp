@@ -265,6 +265,8 @@ const TIMED_OUT = /did not open a CDP endpoint/;
 const PROXY_CREDENTIALS = /Proxy credentials are not supported/;
 const PROFILE_NOT_ABSOLUTE = /must be an absolute path/;
 const PROFILE_IN_ROOT = /must not be the root of a drive or file system/;
+const PROFILE_NOT_WINDOWS = /must be a Windows path for a \.exe browser/;
+const LINUX_BROWSER = '/usr/bin/chromium';
 
 /** Run something with env vars set, restoring the previous values afterwards. */
 async function withTemporaryEnv<T>(
@@ -477,13 +479,97 @@ test.describe('cdp-launch configuration', () => {
         'D:\\cdp',
         'C:\\',
         'C:\\Users\\..\\cdp',
-        '/cdp-profile',
+        // The same places written the WSL way, which are read as the above.
+        '/mnt/c/cdp-profile',
+        '/mnt/D/cdp',
+        '/mnt/c/',
+        '/mnt/c',
       ].map((cdpLaunchUserDataDir) =>
         expect(
           resolveCLIConfig({ ...validOptions, cdpLaunchUserDataDir })
         ).rejects.toThrow(PROFILE_IN_ROOT)
       )
     );
+  });
+
+  test('refuses a folder in the root of the file system for a Linux browser', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    await expect(
+      resolveCLIConfig({
+        ...validOptions,
+        executablePath: LINUX_BROWSER,
+        cdpLaunchUserDataDir: '/cdp-profile',
+      })
+    ).rejects.toThrow(PROFILE_IN_ROOT);
+  });
+
+  test('says what a WSL path was read as when it refuses it', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    await expect(
+      resolveCLIConfig({
+        ...validOptions,
+        cdpLaunchUserDataDir: '/mnt/c/cdp-profile',
+      })
+    ).rejects.toThrow('"/mnt/c/cdp-profile" (C:\\cdp-profile)');
+  });
+
+  test('reads a /mnt drive path as the Windows folder for a .exe browser', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    const cases = [
+      [
+        '/mnt/c/Users/tester/cdp-profile-9222',
+        'C:\\Users\\tester\\cdp-profile-9222',
+      ],
+      ['/mnt/d/chrome/cdp-profile-9222/', 'D:\\chrome\\cdp-profile-9222'],
+      ['/mnt/C/Users/tester/p', 'C:\\Users\\tester\\p'],
+      ['/mnt/c/Users//tester/p', 'C:\\Users\\tester\\p'],
+    ];
+    const configs = await Promise.all(
+      cases.map(([cdpLaunchUserDataDir]) =>
+        resolveCLIConfig({ ...validOptions, cdpLaunchUserDataDir })
+      )
+    );
+    expect(
+      configs.map((config) => config.browser.cdpLaunch?.userDataDir)
+    ).toEqual(cases.map(([, windowsPath]) => windowsPath));
+  });
+
+  test('refuses a path without a drive letter for a .exe browser', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    // Windows reads these against the current drive, so the profile would land
+    // in the root of it. /mnt/cc is not a drive, and nothing here is mapped.
+    await Promise.all(
+      [
+        '/home/tester/cdp-profile-9222',
+        '/tmp/x/y',
+        '/mnt/cc/Users/tester/p',
+        '\\Users\\tester\\p',
+      ].map((cdpLaunchUserDataDir) =>
+        expect(
+          resolveCLIConfig({ ...validOptions, cdpLaunchUserDataDir })
+        ).rejects.toThrow(PROFILE_NOT_WINDOWS)
+      )
+    );
+  });
+
+  test('leaves a POSIX path alone for a Linux browser', async () => {
+    const { resolveCLIConfig } = await import('../lib/config.js');
+    const accepted = [
+      '/home/tester/cdp-profile-9222',
+      '/mnt/c/Users/tester/cdp-profile-9222',
+    ];
+    const configs = await Promise.all(
+      accepted.map((cdpLaunchUserDataDir) =>
+        resolveCLIConfig({
+          ...validOptions,
+          executablePath: LINUX_BROWSER,
+          cdpLaunchUserDataDir,
+        })
+      )
+    );
+    expect(
+      configs.map((config) => config.browser.cdpLaunch?.userDataDir)
+    ).toEqual(accepted);
   });
 
   test('refuses a relative or unexpanded profile folder', async () => {
@@ -511,7 +597,6 @@ test.describe('cdp-launch configuration', () => {
       'C:/Users/tester/cdp-profile-9222',
       'D:\\chrome\\cdp-profile-9222',
       '\\\\server\\share\\cdp-profile-9222',
-      '/home/tester/cdp-profile-9222',
     ];
     const configs = await Promise.all(
       accepted.map((cdpLaunchUserDataDir) =>

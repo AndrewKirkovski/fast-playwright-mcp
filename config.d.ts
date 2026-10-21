@@ -105,9 +105,12 @@ export type Config = {
        * `C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222`
        * when spawning a Windows binary from WSL. Use one directory per port and
        * reuse it. It must be absolute and not the root of a drive or a folder
-       * directly in it; `~` and `%LOCALAPPDATA%` are not expanded. A profile that
-       * is already open in another window cannot be reused: the launch hands off
-       * to the running instance and never opens the debugging port.
+       * directly in it; `~` and `%LOCALAPPDATA%` are not expanded. For a `.exe`
+       * browser it must be a Windows path: `/mnt/<drive>/...` is read as the
+       * same folder on that drive, and any other path without a drive letter is
+       * refused. A profile that is already open in another window cannot be
+       * reused: the launch hands off to the running instance and never opens the
+       * debugging port.
        */
       userDataDir?: string;
 

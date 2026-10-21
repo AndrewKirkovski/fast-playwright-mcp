@@ -392,6 +392,7 @@ This mode is entirely opt-in. Without the flag nothing changes: a Windows server
 - **A dedicated profile directory**, given in a form the launched browser understands — a Windows path such as `C:\Users\<you>\AppData\Local\fast-playwright-mcp\cdp-profile-9222` when launching a Windows browser from WSL. This is required rather than optional: launching Chrome against a profile that is already open makes the new invocation hand off to the running instance and exit, so the debugging port never opens. Your everyday Chrome profile cannot be used. Sign in once inside the dedicated profile and it keeps those logins like any other persistent profile.
   - **One directory per port.** Name it after the port, as above, and reuse it on every run instead of creating a new one: Chrome fills a profile folder with cache and settings, and nothing deletes it for you.
   - **Write the full path out.** It must be absolute. `%LOCALAPPDATA%` and `~` are not expanded, and a relative path is refused. A folder directly in the root of a drive, such as `C:\cdp-profile`, is refused too, because that is where stray profile folders pile up.
+  - **A `.exe` browser needs a Windows path.** Give a drive letter or a share, for example `C:\Users\you\...`. A WSL path under `/mnt/<drive>/` is read as the folder it stands for, so `/mnt/c/Users/you/...` becomes `C:\Users\you\...`. Any other path that starts with `/` is refused, because Windows would read it against the current drive and put the profile in the root of it.
 
 **Behaviour**
 

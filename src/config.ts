@@ -43,6 +43,11 @@ export const DEFAULT_CDP_LAUNCH_PORT = 9222;
 
 /** A root (`C:\`, `/`) or a folder sitting directly in one (`C:\name`, `/name`). */
 const ROOT_OR_ROOT_CHILD = /^(?:[A-Za-z]:)?[\\/]+[^\\/]*[\\/]*$/;
+/** A Windows absolute path: a drive letter, or a UNC share. */
+const WINDOWS_ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
+/** How WSL shows a Windows drive: `/mnt/c`, `/mnt/c/Users/me`. */
+const WSL_DRIVE_PATH = /^\/mnt\/([A-Za-z])(?:\/(.*))?$/;
+const WINDOWS_EXECUTABLE = /\.exe$/i;
 
 const defaultConfig: FullConfig = {
   browser: {
@@ -146,23 +151,57 @@ function normalizeDeclaredCdpLaunch(declared: Config): Config {
  * Both forms of separator are accepted because the path is in the browser's
  * format, not necessarily the format of the platform this server runs on.
  */
-function validateCdpLaunchUserDataDir(userDataDir: string): void {
+function validateCdpLaunchUserDataDir(
+  userDataDir: string,
+  windowsBrowser: boolean,
+  given = userDataDir
+): void {
+  // Show what the user typed, and what it was read as when that differs.
+  const shown =
+    given === userDataDir ? `"${given}"` : `"${given}" (${userDataDir})`;
   if (!win32.isAbsolute(userDataDir)) {
     throw new Error(
-      `--cdp-launch-user-data-dir must be an absolute path, got "${userDataDir}". ` +
+      `--cdp-launch-user-data-dir must be an absolute path, got ${shown}. ` +
         'A relative path depends on the folder the browser starts in, and ~ and ' +
         '%LOCALAPPDATA% are not expanded, so write the full path out ' +
         '(for example C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222).'
     );
   }
+  if (windowsBrowser && !WINDOWS_ABSOLUTE_PATH.test(userDataDir)) {
+    // A rooted path without a drive letter means "the current drive" to Windows,
+    // so `/home/me/profile` would land in `C:\home\me\profile`.
+    throw new Error(
+      `--cdp-launch-user-data-dir must be a Windows path for a .exe browser, got ${shown}. ` +
+        'A path such as /home/me/profile is read against the current drive, which ' +
+        'puts the profile folder in the root of it. Use a path with a drive letter ' +
+        '(for example C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222), ' +
+        'or /mnt/c/Users/<you>/... which is read as the same folder on C:.'
+    );
+  }
   if (ROOT_OR_ROOT_CHILD.test(win32.normalize(userDataDir))) {
     throw new Error(
-      `--cdp-launch-user-data-dir must not be the root of a drive or file system, or a folder directly in it, got "${userDataDir}". ` +
+      `--cdp-launch-user-data-dir must not be the root of a drive or file system, or a folder directly in it, got ${shown}. ` +
         'The browser would leave its profile folder there. Use a folder further down, ' +
         'dedicated to one port (for example ' +
         'C:\\Users\\<you>\\AppData\\Local\\fast-playwright-mcp\\cdp-profile-9222).'
     );
   }
+}
+
+/**
+ * Read a WSL mount path as the Windows path it stands for: `/mnt/c/Users/me`
+ * is `C:\Users\me`. Someone starting `chrome.exe` from WSL writes both the
+ * executable and the profile folder as `/mnt/c/...`, and Windows would read
+ * the second one as `\mnt\c\...` on its current drive. Anything else is
+ * returned as it was.
+ */
+function windowsPathFromWslMount(path: string): string {
+  const match = WSL_DRIVE_PATH.exec(path);
+  if (!match) {
+    return path;
+  }
+  const [, drive, rest = ''] = match;
+  return `${drive.toUpperCase()}:\\${rest.split('/').filter(Boolean).join('\\')}`;
 }
 
 /**
@@ -218,7 +257,12 @@ function validateCdpLaunchConfig(config: FullConfig): void {
         'and never open the debugging port.'
     );
   }
-  validateCdpLaunchUserDataDir(cdpLaunch.userDataDir);
+  const windowsBrowser = WINDOWS_EXECUTABLE.test(launchOptions.executablePath);
+  const given = cdpLaunch.userDataDir;
+  if (windowsBrowser) {
+    cdpLaunch.userDataDir = windowsPathFromWslMount(given);
+  }
+  validateCdpLaunchUserDataDir(cdpLaunch.userDataDir, windowsBrowser, given);
   if (browserName !== 'chromium') {
     throw new Error(
       `--cdp-launch speaks the Chrome DevTools Protocol and is not supported for ${browserName}.`

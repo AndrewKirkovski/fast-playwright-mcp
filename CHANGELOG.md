@@ -20,7 +20,9 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   the browser itself with a TCP debugging port and connects over CDP. Supporting flags:
   `--cdp-launch-port` (default `9222`), `--cdp-launch-user-data-dir` (required; must be a dedicated
   profile, one per port, in the launched browser's own path format; a relative path or a folder
-  directly in the root of a drive is refused), and repeatable `--cdp-launch-arg`. Also
+  directly in the root of a drive is refused, and for a `.exe` browser `/mnt/c/...` is read as
+  `C:\...` while any other path without a drive letter is refused), and repeatable
+  `--cdp-launch-arg`. Also
   configurable as `browser.cdpLaunch` and via `PLAYWRIGHT_MCP_CDP_LAUNCH*`. The browser starts
   lazily on first use, an existing one on the port is reused, and it outlives the server. Proxy,
   sandbox and `launchOptions.args` settings are translated into browser flags; `--user-data-dir` and
