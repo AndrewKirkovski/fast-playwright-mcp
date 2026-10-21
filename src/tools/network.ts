@@ -85,26 +85,35 @@ function applyFilters(
   options: NetworkFilterOptions
 ): [playwright.Request, playwright.Response | null][] {
   // Convert to NetworkRequest format and use existing filter utility
-  const networkRequests: NetworkRequest[] = requestList.map(
-    ([request, response]) => ({
-      url: request.url(),
-      method: request.method(),
-      status: response?.status(),
-      statusText: response?.statusText() || '',
-      headers: response?.headers() || {},
-      timestamp: Date.now(),
-      duration: undefined,
-    })
-  );
+  const originals = new Map<
+    NetworkRequest,
+    [playwright.Request, playwright.Response | null]
+  >();
+  for (const entry of requestList) {
+    const [request, response] = entry;
+    originals.set(
+      {
+        url: request.url(),
+        method: request.method(),
+        status: response?.status(),
+        statusText: response?.statusText() || '',
+        headers: response?.headers() || {},
+        timestamp: Date.now(),
+        duration: undefined,
+      },
+      entry
+    );
+  }
 
-  const filtered = filterNetworkRequests(networkRequests, options);
+  // The filter hands back the objects it was given, so match them by identity.
+  // Matching on URL and method would also keep a second request to the same URL
+  // that the filter dropped, such as a 500 next to a 200.
+  const kept = new Set(filterNetworkRequests([...originals.keys()], options));
 
-  // Map back to original format
-  return requestList.filter(([request]) =>
-    filtered.some(
-      (f) => f.url === request.url() && f.method === request.method()
-    )
-  );
+  // Map back to original format, in the original order
+  return [...originals]
+    .filter(([networkRequest]) => kept.has(networkRequest))
+    .map(([, entry]) => entry);
 }
 
 function buildFilterOptions(
