@@ -267,8 +267,9 @@ const SURROUNDING_DASHES = /^-+|-+$/g;
  *  the result. Without that, the second agent would collide with the first and
  *  be refused a profile it had explicitly asked for. Trimming the surrounding
  *  dashes is only tidiness; what keeps names clear of the `base--{n}` fallback
- *  directories is their doubled separator. */
-function sanitizeProfileName(profile: string): string {
+ *  directories is their doubled separator. Exported for the test that checks
+ *  those guarantees without launching a browser. */
+export function sanitizeProfileName(profile: string): string {
   const cleaned = profile
     .replace(UNSAFE_PROFILE_CHARS, '-')
     .slice(0, 64)

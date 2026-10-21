@@ -25,6 +25,7 @@ import {
   CLAIM_FILE,
   contextFactory,
   isProfileLocked,
+  sanitizeProfileName,
   takeProfileClaim,
 } from '../src/browser-context-factory.js';
 import { resolveConfig } from '../src/config.js';
@@ -32,8 +33,14 @@ import { expect, test } from './fixtures.js';
 
 /** A fallback profile directory: the base name plus a double-dash slot. */
 const FALLBACK_SLOT = /mcp-[\w.-]+?--2\b/;
-/** Any fallback slot directory, at the end of a path. */
+/** The end of a fallback slot directory: a double dash and a number. */
 const SLOT_DIRECTORY = /--\d+$/;
+/** The fingerprint every sanitized profile name ends in: the first seven hex
+ *  characters of a hash of the original name, after a dot. A name with nothing
+ *  left once cleaned is the fingerprint alone. */
+const NAME_FINGERPRINT = /(?:^|\.)[0-9a-f]{7}$/;
+/** Every profile directory starts with this, whatever the profile is called. */
+const PROFILE_DIRECTORY = /^mcp-/;
 // The refusal also has to name the hidden claim file, because a claim kept alive
 // by a reused process id is otherwise impossible for the user to find.
 const PINNED_REFUSAL =
@@ -251,27 +258,41 @@ test('profile names that clean to the same text stay separate', async ({
   }
 });
 
-test('a profile name can never claim a fallback slot directory', async ({
-  mcpBrowser,
-}) => {
-  const engine = engineOf(mcpBrowser);
-  // Fallback profiles are `base--{n}`; a name is trimmed of dashes so it cannot
-  // produce one. Otherwise `--profile 2` and the first fallback would be the
-  // same directory and the named agent, promised no contention, would lose.
-  const clientInfo = {
-    name: 'test',
-    version: '1',
-    rootPath: test.info().title,
-  };
-  const named = await makeFactory(engine, '-2').createContext(
-    clientInfo,
-    new AbortController().signal
-  );
-  try {
-    expect(named.userDataDir).not.toMatch(SLOT_DIRECTORY);
-  } finally {
-    await named.close();
+test('a profile name can never claim a fallback slot directory', () => {
+  // Fallback profiles are `base--{n}` and a named profile lives in the same
+  // folder, so `--profile 2` must not come out as one of them: the named agent,
+  // promised no contention, would lose the directory to the first fallback.
+  // What prevents that is the fingerprint every name ends in. A slot ends in
+  // digits after a double dash; a name ends in seven hex characters after a dot
+  // (or is just those, when nothing of it survives cleaning), whatever the name
+  // looked like. No browser is needed to check it.
+  const names = [
+    '2',
+    '-2',
+    '--2',
+    'x--2',
+    'x--',
+    '--',
+    // Two names alike in their first 64 characters clean to the same text, so
+    // only the hash of the original keeps them apart.
+    'a'.repeat(70),
+    'a'.repeat(71),
+    // These two clean to "agent-1" as well.
+    'agent 1',
+    'agent/1',
+  ];
+  const results = new Set<string>();
+  for (const name of names) {
+    const result = sanitizeProfileName(name);
+    expect(result, name).not.toMatch(SLOT_DIRECTORY);
+    expect(result, name).toMatch(NAME_FINGERPRINT);
+    results.add(result);
   }
+  // Different names never share a directory.
+  expect(results.size).toBe(names.length);
+  // The same name always gives the same directory, or a profile could not be
+  // picked up again on the next run.
+  expect(sanitizeProfileName('agent 1')).toBe(sanitizeProfileName('agent 1'));
 });
 
 test('a running browser makes its profile read as locked', async ({
@@ -460,13 +481,22 @@ test('profile names cannot escape the profiles directory', async ({
     rootPath: test.info().title,
   };
   const root = test.info().outputPath('profiles');
-  const context = await makeFactory(engine, '../../escaped').createContext(
+  // The folder is named `mcp-<browser>-<hash>-<name>` before it is joined onto
+  // the root, so the name's first `..` becomes part of that text
+  // (`mcp-chromium-1a2b3c4-..`) and the next `..` only cancels it. Two levels
+  // therefore stay inside the root even when the name is not cleaned; it takes
+  // three to climb out of it, which is what this test needs to catch.
+  const context = await makeFactory(engine, '../../../escaped').createContext(
     clientInfo,
     new AbortController().signal
   );
   try {
-    // The whole profile landed inside the root: the name contributed one
-    // directory there and nothing was created above it.
+    // The profile is a direct child of the root. Uncleaned, it would be a
+    // sibling of the root instead.
+    const profileDir = context.userDataDir ?? '';
+    expect(path.dirname(profileDir)).toBe(root);
+    expect(path.basename(profileDir)).toMatch(PROFILE_DIRECTORY);
+    // Nothing else was created in the root, or above it.
     const entries = await fs.readdir(root);
     expect(entries).toHaveLength(1);
     expect(entries[0]).toContain('escaped');
