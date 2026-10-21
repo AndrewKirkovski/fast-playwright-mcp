@@ -21,7 +21,11 @@
  */
 
 import { expect, test } from '@playwright/test';
-import { skipWhenBrowserNotInstalled } from './test-helpers.js';
+import { BROWSER_NOT_INSTALLED_MESSAGE } from '../src/browser-context-factory.js';
+import {
+  isBrowserNotInstalled,
+  skipWhenBrowserNotInstalled,
+} from './test-helpers.js';
 
 const NAVIGATION_FAILED = /ERR_FAILED/;
 const LAUNCH_FAILED = /Browser closed unexpectedly/;
@@ -29,6 +33,31 @@ const LAUNCH_FAILED = /Browser closed unexpectedly/;
 const failure = (text: string) => ({
   isError: true,
   content: [{ type: 'text' as const, text }],
+});
+
+test('the message the context factories send for a missing browser is recognised', () => {
+  // This is the text a client really receives: the factories replace
+  // Playwright's own error with it. A helper that only looked for Playwright's
+  // wording would never skip, and a missing Firefox would fail four tests.
+  expect(
+    isBrowserNotInstalled(failure(`Error: ${BROWSER_NOT_INSTALLED_MESSAGE}`))
+  ).toBe(true);
+});
+
+test("Playwright's own missing executable error is recognised too", () => {
+  expect(
+    isBrowserNotInstalled(
+      failure("browserType.launch: Executable doesn't exist at C:\\x\\firefox")
+    )
+  ).toBe(true);
+});
+
+test('other errors and successful responses are not a missing browser', () => {
+  expect(isBrowserNotInstalled(failure('Error: net::ERR_FAILED'))).toBe(false);
+  expect(
+    isBrowserNotInstalled({ content: [{ type: 'text', text: 'ok' }] })
+  ).toBe(false);
+  expect(isBrowserNotInstalled({ isError: true })).toBe(false);
 });
 
 test('a successful response is left alone', () => {

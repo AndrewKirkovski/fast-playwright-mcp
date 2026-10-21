@@ -22,6 +22,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { expect, test } from '@playwright/test';
 import type { Page } from 'playwright';
+import { BROWSER_NOT_INSTALLED_MESSAGE } from '../src/browser-context-factory.js';
 import { DiagnosticThresholds } from '../src/diagnostics/diagnostic-thresholds.js';
 import type { SearchCriteria } from '../src/diagnostics/element-discovery.js';
 import { SmartConfigManager } from '../src/diagnostics/smart-config.js';
@@ -334,7 +335,21 @@ export async function navigateToUrl(
   });
 }
 
-const BROWSER_NOT_INSTALLED = /Executable doesn't exist/;
+// Playwright's own text, in case an error reaches a client without passing
+// through a context factory, which replaces it with the message below.
+const PLAYWRIGHT_EXECUTABLE_MISSING = /Executable doesn't exist/;
+
+/** Whether a tool response is the error for a browser that is not installed. */
+export function isBrowserNotInstalled(response: CallToolResponse): boolean {
+  if (!response.isError) {
+    return false;
+  }
+  const text = String(JSON.stringify(response.content));
+  return (
+    text.includes(BROWSER_NOT_INSTALLED_MESSAGE) ||
+    PLAYWRIGHT_EXECUTABLE_MISSING.test(text)
+  );
+}
 
 /**
  * Skip the test when a tool call failed only because the browser it needs is not
@@ -346,11 +361,13 @@ export function skipWhenBrowserNotInstalled(response: CallToolResponse): void {
   if (!response.isError) {
     return;
   }
-  const text = JSON.stringify(response.content);
-  if (BROWSER_NOT_INSTALLED.test(text)) {
+  if (isBrowserNotInstalled(response)) {
     test.skip(true, 'the browser is not installed');
   }
-  expect(response.isError, text).toBeFalsy();
+  expect(
+    response.isError,
+    String(JSON.stringify(response.content))
+  ).toBeFalsy();
 }
 
 /**

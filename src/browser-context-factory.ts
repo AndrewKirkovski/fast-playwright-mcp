@@ -27,6 +27,12 @@ import { createHash } from './utils/guid.js';
 import { browserDebug, logUnhandledError, testDebug } from './utils/log.js';
 import { registryDirectory } from './utils/playwright-internal.js';
 
+/** What the factories throw in place of Playwright's own "Executable doesn't
+ *  exist" error, which is the text a client sees. Exported so the test helper
+ *  that skips on a missing browser matches this text and cannot drift from it. */
+export const BROWSER_NOT_INSTALLED_MESSAGE =
+  'Browser specified in your config is not installed. Either install it (likely) or change the config.';
+
 function getBrowserType(browserName: string): BrowserType {
   switch (browserName) {
     case 'chromium':
@@ -374,9 +380,7 @@ class IsolatedContextFactory extends BaseContextFactory {
       })
       .catch((error) => {
         if (error.message.includes("Executable doesn't exist")) {
-          throw new Error(
-            'Browser specified in your config is not installed. Either install it (likely) or change the config.'
-          );
+          throw new Error(BROWSER_NOT_INSTALLED_MESSAGE);
         }
         throw error;
       });
@@ -565,9 +569,7 @@ class PersistentContextFactory implements BrowserContextFactory {
         error instanceof Error &&
         error.message.includes("Executable doesn't exist")
       ) {
-        throw new Error(
-          'Browser specified in your config is not installed. Either install it (likely) or change the config.'
-        );
+        throw new Error(BROWSER_NOT_INSTALLED_MESSAGE);
       }
       if (
         error instanceof Error &&
