@@ -550,19 +550,20 @@ test('the cache state can be changed while offline (chromium)', async ({
     args: ['--caps=network', '--browser=chromium'],
   });
   setServerContent(server, '/', '<title>Net</title>');
-  await client.callTool({
-    name: 'browser_navigate',
-    arguments: { url: server.PREFIX },
-  });
+  await navigateOk(client, server.PREFIX);
 
-  await client.callTool({
+  // Every setup step has to succeed, or the failed navigation at the end would
+  // prove nothing: a refused cache change would leave the page offline too.
+  const offline = await client.callTool({
     name: 'browser_network_state_set',
     arguments: { state: 'offline' },
   });
-  await client.callTool({
+  expect(offline.isError).toBeFalsy();
+  const cacheChanged = await client.callTool({
     name: 'browser_cache_set',
     arguments: { enabled: true },
   });
+  expect(cacheChanged.isError).toBeFalsy();
 
   const navigated = await client.callTool({
     name: 'browser_navigate',

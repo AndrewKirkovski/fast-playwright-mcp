@@ -157,10 +157,15 @@ function throttleSendsFor(sends: CdpSend[], page: string): number[] {
 }
 
 test('a page that refuses CDP does not stop the session from using it', async () => {
-  const { context, sends } = createContext(['a'], { cdpRefused: ['a'] });
+  const { context, sends, cdpAttempts } = createContext(['a'], {
+    cdpRefused: ['a'],
+  });
 
   // The cache default is ambient upkeep, so a refusal is logged, not thrown.
   await expect(context.ensureTab()).resolves.toBeTruthy();
+  // The page really was asked for a CDP session and refused it. Without this
+  // the empty list below would also hold for a Context that never tried.
+  expect(cdpAttempts).toContain('a');
   expect(cacheSendsFor(sends, 'a')).toEqual([]);
 
   await context.dispose();
@@ -230,8 +235,10 @@ test('reset clears a throttle that is still live on a page', async () => {
   });
   expect(throttleSendsFor(sends, 'a')).toEqual([500]);
 
-  // With caching enabled the reset state is inert, so only the forced push keeps
-  // the browser from staying throttled forever.
+  // With caching enabled the reset state is inert, but the page already accepted
+  // a throttle, so the Context still holds a record for it and pushes the inert
+  // state to clear it. (`force` is for a page that refused earlier, which the
+  // test above covers.)
   await expect(context.resetNetwork()).resolves.toBe(true);
   expect(throttleSendsFor(sends, 'a')).toEqual([500, 0]);
 
