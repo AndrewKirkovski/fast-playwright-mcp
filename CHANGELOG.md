@@ -16,7 +16,10 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   `textGone:Loading`, `element:#done` (any Playwright selector), `url:/done` or `dialog`. The wait
   runs after the signals and before the snapshot, with the limit of 15 seconds. If it does not hold,
   the answer gets one line and the action still counts as done. A bad name fails before the action.
-  `browser_wait_for` accepts the same string in its `expectation`.
+  `browser_wait_for` accepts the same string in its `expectation`. A text or an element is found in
+  any frame of the page, and `textGone` means gone from all frames.
+- **`browser_wait_for` takes `diveInIframes`** (default off), so that `text` and `textGone` also look
+  in child frames.
 - **`--cdp-launch` — drive a Windows browser from a server running inside WSL.** Playwright always
   launches Chromium with `--remote-debugging-pipe` and drives it over inherited file descriptors,
   which do not survive the WSL → Windows interop boundary, so `--executable-path` pointed at

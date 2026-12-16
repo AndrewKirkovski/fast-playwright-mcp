@@ -1,3 +1,4 @@
+import type * as playwright from 'playwright';
 import { TIMEOUTS } from '../config/constants.js';
 import type { Tab } from '../tab.js';
 
@@ -11,6 +12,9 @@ import type { Tab } from '../tab.js';
  *   element:#done        an element is visible (any Playwright selector)
  *   url:/done            the page address contains the text
  *   dialog               a dialog opened
+ *
+ * A text or an element can be in any frame of the page: the caller names what
+ * happens, not where. textGone means gone from all frames.
  *
  * The page sends no signal for a timer that it sets itself, for example an
  * alert after a short delay. The caller names such an effect here. Without a
@@ -95,6 +99,70 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === 'TimeoutError';
 }
 
+type Find = (frame: playwright.Frame) => playwright.Locator;
+
+// Hidden copies of a text are common, so only visible matches count.
+const firstVisible = (find: Find, frame: playwright.Frame) =>
+  find(frame).filter({ visible: true }).first();
+
+/**
+ * Wait until a match is visible in any frame, also in a frame that comes later.
+ * The wait in the main frame decides about the errors: the limit, a bad
+ * selector or a closed page. A child frame can only end the wait with a match.
+ */
+export async function visibleInAnyFrame(
+  page: playwright.Page,
+  find: Find,
+  timeout: number
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  const wait = (frame: playwright.Frame) =>
+    firstVisible(find, frame).waitFor({
+      state: 'visible',
+      timeout: Math.max(1, deadline - Date.now()),
+    });
+  let onFrame: (frame: playwright.Frame) => void = () => {
+    // Replaced below
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      onFrame = (frame) => {
+        wait(frame).then(resolve, () => {
+          // No match in this frame, or the frame went away.
+        });
+      };
+      page.on('frameattached', onFrame);
+      for (const frame of page.frames()) {
+        if (frame !== page.mainFrame()) {
+          onFrame(frame);
+        }
+      }
+      wait(page.mainFrame()).then(resolve, reject);
+    });
+  } finally {
+    page.off('frameattached', onFrame);
+  }
+}
+
+/** Wait until no frame has a visible match. A frame that goes away has none. */
+export async function goneFromAllFrames(
+  page: playwright.Page,
+  find: Find,
+  timeout: number
+): Promise<void> {
+  await Promise.all(
+    page.frames().map(async (frame) => {
+      try {
+        await firstVisible(find, frame).waitFor({ state: 'hidden', timeout });
+      } catch (error) {
+        if (frame === page.mainFrame() || isTimeout(error)) {
+          throw error;
+        }
+      }
+    })
+  );
+}
+
 async function waitForPage(
   tab: Tab,
   condition: WaitCondition,
@@ -103,22 +171,25 @@ async function waitForPage(
   const { page } = tab;
   switch (condition.kind) {
     case 'text':
-      await page
-        .getByText(condition.value)
-        .first()
-        .waitFor({ state: 'visible', timeout });
+      await visibleInAnyFrame(
+        page,
+        (frame) => frame.getByText(condition.value),
+        timeout
+      );
       return;
     case 'textGone':
-      await page
-        .getByText(condition.value)
-        .first()
-        .waitFor({ state: 'hidden', timeout });
+      await goneFromAllFrames(
+        page,
+        (frame) => frame.getByText(condition.value),
+        timeout
+      );
       return;
     case 'element':
-      await page
-        .locator(condition.value)
-        .first()
-        .waitFor({ state: 'visible', timeout });
+      await visibleInAnyFrame(
+        page,
+        (frame) => frame.locator(condition.value),
+        timeout
+      );
       return;
     case 'url':
       await page.waitForURL((url) => url.href.includes(condition.value), {

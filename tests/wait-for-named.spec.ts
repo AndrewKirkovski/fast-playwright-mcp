@@ -216,3 +216,77 @@ test('a step of browser_batch_execute takes waitFor', async ({
   expect(result.isError).toBeFalsy();
   expect(text(result)).toContain('Saved');
 });
+
+// Apps put pages into frames, also nested and without an address.
+const FRAMES = `<button type="button" onclick="setTimeout(() => {
+    const inner = document.querySelector('iframe').contentDocument.querySelector('iframe').contentDocument;
+    inner.querySelector('#wait')?.remove();
+    const p = inner.createElement('p'); p.id = 'done'; p.textContent = 'Saved in the frame'; inner.body.append(p);
+  }, ${DELAY})">Go</button>
+  <iframe srcdoc="<iframe srcdoc='<p id=wait>Please wait</p><p hidden>Saved in the frame</p>'></iframe>"></iframe>`;
+
+for (const condition of [
+  'text:Saved in the frame',
+  'element:#done',
+  'textGone:Please wait',
+]) {
+  test(`waitFor ${condition} looks in child frames`, async ({
+    client,
+    server,
+  }) => {
+    await open(client, server, FRAMES);
+    const start = Date.now();
+
+    const result = await click(client, condition);
+
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).not.toContain('did not hold');
+    expect(Date.now() - start).toBeGreaterThan(DELAY - 100);
+    expect(Date.now() - start).toBeLessThan(10_000);
+  });
+}
+
+test('waitFor text finds a frame that comes later', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<button type="button" onclick="setTimeout(() => { const f = document.createElement('iframe'); f.srcdoc = '<p>Saved late</p>'; document.body.append(f); }, ${DELAY})">Go</button>`
+  );
+
+  const result = await click(client, 'text:Saved late');
+
+  expect(result.isError).toBeFalsy();
+  expect(text(result)).not.toContain('did not hold');
+});
+
+test('browser_wait_for looks in child frames only with diveInIframes', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<iframe srcdoc="<p>Only in the frame</p>"></iframe>`
+  );
+  const wait = (args: Record<string, unknown>) =>
+    client.callTool({ name: 'browser_wait_for', arguments: args });
+
+  const inFrames = await wait({
+    text: 'Only in the frame',
+    textGone: 'Loading',
+    diveInIframes: true,
+  });
+  expect(inFrames.isError).toBeFalsy();
+
+  const stillThere = await wait({
+    textGone: 'Only in the frame',
+    diveInIframes: true,
+  });
+  expect(stillThere.isError).toBe(true);
+
+  const topOnly = await wait({ text: 'Only in the frame' });
+  expect(topOnly.isError).toBe(true);
+});
