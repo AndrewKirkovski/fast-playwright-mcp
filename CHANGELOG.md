@@ -12,6 +12,11 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
 ## [Unreleased]
 
 ### Added
+- **`expectation.waitFor`: name what to wait for after an action.** One string: `text:Saved`,
+  `textGone:Loading`, `element:#done` (any Playwright selector), `url:/done` or `dialog`. The wait
+  runs after the signals and before the snapshot, with the limit of 15 seconds. If it does not hold,
+  the answer gets one line and the action still counts as done. A bad name fails before the action.
+  `browser_wait_for` accepts the same string in its `expectation`.
 - **`--cdp-launch` — drive a Windows browser from a server running inside WSL.** Playwright always
   launches Chromium with `--remote-debugging-pipe` and drives it over inherited file descriptors,
   which do not survive the WSL → Windows interop boundary, so `--executable-path` pointed at
@@ -77,11 +82,35 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   page JS) and is a security escalation we chose not to enable by default.
 
 ### Fixed
-- **An action that starts a request no longer waits for 15 seconds.** After a click, the server waits for
-  the requests that the click started. Without a page change, this wait ended only at its limit, also when
-  each request had succeeded. Failed requests, open event streams and answers that the page never reads
-  also held it. The wait now ends when no request runs for one second. It includes a request that the first answer starts, and a page change
-  after the answer, for example after a login.
+- **An action no longer waits a fixed time.** After each action the server waited one second of
+  quiet time, 1.5 seconds more after a page change and 2 seconds after each answer, and hoped that the
+  page was ready. Ten clicks in a row took 10.4 s, where Playwright itself takes 0.3 to 0.5 s. The wait now ends on signals of the browser:
+  no request that the page waits for is running (document, style sheet, script, `fetch` and XHR), a
+  page change that started has loaded, and the page had one more render opportunity (two animation
+  frames; one turn of the event loop when the page is hidden or draws no frames). That covers a
+  request that the first answer starts and a page change after an answer, for example after a login.
+  A `fetch` or XHR counts as answered when its headers arrive, since a page does not have to read the
+  body and Chromium then never reports the end. Images, fonts, media, event streams, WebSockets and
+  downloads no longer hold the wait. A page that closes or crashes, or a dialog that blocks it, ends
+  the wait at once. The limit of 15 seconds stays as the last exit for a page that never gets quiet.
+  When it is reached, the answer says so in one line and names what was still running, at most three
+  addresses and without their query part.
+- **An action waits for its element.** The server looked for an element once and failed if it was
+  not there yet, and the fixed wait after the previous action hid this. A button that appeared 2.5 s
+  after a click gave an error with the server and worked with Playwright. Now `browser_click`,
+  `browser_type`, `browser_hover`, `browser_select_option`, `browser_drag`, `browser_fill_form`,
+  `browser_evaluate` with selectors and element screenshots wait for the element with Playwright's
+  own `locator.waitFor`, up to the action limit of 5 seconds
+  (`TIMEOUTS.DEFAULT_PAGE_TIMEOUT`). It works with alternative selectors, with `diveInIframes` and
+  with an iframe that appears or reloads later. An invalid selector, an ambiguous match and a `ref`
+  fail at once. The reading tools (`browser_verify_*`, `browser_inspect_html`,
+  `browser_find_elements`, the diagnose tools) do not wait: a missing element is an answer there.
+- **The retries of the snapshot and the wait for a page change use signals.** A snapshot that fails
+  because the page changed under it waits for the new document, not for 0.5 and 1 second. The wait for
+  a page change in a snapshot waits for the load state of the page, and no longer polls every 100 ms
+  or waits 5 seconds after a change inside the document (`pushState`). A navigation that ends in a
+  download waits for the entry of the download, not for 0.5 seconds. The pause of 10 ms for each
+  selector in the resolver is gone.
 - **`--save-trace` no longer crashes the server.** Playwright 1.61's `startTraceViewerServer()` throws
   when called without options; the trace-viewer startup (which only prints a convenience URL) is now
   guarded so a viewer failure can't take down the server. The trace file is still saved via context
@@ -109,6 +138,14 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
 - Bumped `ws` `^8.18.1` → `^8.21.0`, clearing GHSA-58qx-3vcg-4xpx (uninitialized memory disclosure).
 
 ### Changed
+- **A timer that the page sets by itself is not waited for.** The browser sends no signal for a timer,
+  for example an `alert` after 100 ms. With the fixed wait, such an effect was often in the answer
+  of the action, by luck. Now it shows in the next answer, or the caller names it with
+  `expectation.waitFor` (`dialog`, `text:...`). The test `alert dialog w/ race` names the dialog, and
+  a test shows that a dialog that is not named appears in the next answer.
+- **Removed the constants `WAIT_FOR_COMPLETION`, `STABILITY_WAIT`, `NETWORK_IDLE_TIMEOUT` and
+  `RETRY_DELAY`** of `TIMEOUTS`. Added `COMPLETION_LIMIT` (15 s) and `FRAME_SIGNAL_LIMIT` (1 s). The
+  limits for the error case are all in `src/config/constants.ts`.
 - **Rolled Playwright to `1.61.0-alpha-1781023400000`** (from `1.58.0-alpha-1766189059000`; tracks
   microsoft v0.0.76). 1.61 bundled playwright-core's internals and removed several internal methods
   this fork relied on. All internal reach-throughs are now centralized behind a typed declaration in
