@@ -170,6 +170,9 @@ export interface SelectorResolutionResult {
   resolutionTimeMs: number;
   /** Error message if resolution failed */
   error?: string;
+  /** Set when the selector is valid but nothing matches it (yet). An action may
+   *  wait for such an element. Never set for an invalid or ambiguous selector. */
+  absent?: boolean;
 }
 
 /**
@@ -185,6 +188,10 @@ export interface BatchResolutionOptions {
   /** When true, css/role/text selectors also search child `<iframe>`s (main
    *  frame first). Default false — top-document only, matching upstream. */
   diveInIframes?: boolean;
+  /** How long to wait for an element that is not there yet, in milliseconds.
+   *  Default 0 (no wait): reading tools report what is on the page now. Actions
+   *  pass the action limit. */
+  waitMs?: number;
 }
 
 /**

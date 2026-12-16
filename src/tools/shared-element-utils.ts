@@ -1,4 +1,5 @@
 import type * as playwright from 'playwright';
+import { TIMEOUTS } from '../config/constants.js';
 import type { Response } from '../response.js';
 import type { Tab } from '../tab.js';
 import type { ElementSelector } from '../types/selectors.js';
@@ -19,16 +20,21 @@ export interface ElementResolutionResult {
  * @param selectors Array of element selectors to resolve
  * @param errorMessage Custom error message prefix for failures
  * @param diveInIframes When true, also search child iframes (default false)
+ * @param waitMs How long to wait for an element that is not there yet. Actions
+ *   wait for the action limit, as Playwright does. A reading tool passes 0 and
+ *   reports what is on the page now.
  * @returns The first successfully resolved locator (+ frame info if in an iframe)
  */
 export async function resolveFirstElement(
   tab: Tab,
   selectors: ElementSelector[],
   errorMessage = 'Failed to resolve element selectors',
-  diveInIframes = false
+  diveInIframes = false,
+  waitMs: number = TIMEOUTS.DEFAULT_PAGE_TIMEOUT
 ): Promise<ElementResolutionResult> {
   const resolutionResults = await tab.resolveElementLocators(selectors, {
     diveInIframes,
+    waitMs,
   });
   const successfulResults = resolutionResults.filter(
     (r) => r.locator && !r.error
@@ -87,8 +93,14 @@ export async function resolveDragElements(
   endLocator: playwright.Locator;
 }> {
   const [startResults, endResults] = await Promise.all([
-    tab.resolveElementLocators(startSelectors, { diveInIframes }),
-    tab.resolveElementLocators(endSelectors, { diveInIframes }),
+    tab.resolveElementLocators(startSelectors, {
+      diveInIframes,
+      waitMs: TIMEOUTS.DEFAULT_PAGE_TIMEOUT,
+    }),
+    tab.resolveElementLocators(endSelectors, {
+      diveInIframes,
+      waitMs: TIMEOUTS.DEFAULT_PAGE_TIMEOUT,
+    }),
   ]);
 
   const startSuccessful = startResults.filter((r) => r.locator && !r.error);
