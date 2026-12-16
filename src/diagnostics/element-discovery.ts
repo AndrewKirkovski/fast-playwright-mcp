@@ -21,17 +21,26 @@ export interface AlternativeElement {
   reason: string;
   element?: playwright.ElementHandle;
   elementId?: string; // Resource ID for tracking
+  /** Name of the frame that holds the element. Not set for the top document. */
+  frame?: string;
 }
 
 export interface ElementDiscoveryOptions {
   originalSelector: string;
   searchCriteria: SearchCriteria;
   maxResults?: number;
+  /** Also search the child frames when true. The top document keeps priority. */
+  diveInIframes?: boolean;
 }
+
+/** Child frames beyond this number are not searched. */
+const MAX_SEARCHED_FRAMES = 20;
 
 export class ElementDiscovery extends DiagnosticBase {
   private readonly smartHandleBatch: SmartHandleBatch;
   private readonly maxBatchSize = 100; // Limit for large searches
+  // The frame that the running search looks in. The top document when not set.
+  private searchRoot: playwright.Page | playwright.Frame | null = null;
 
   constructor(page: playwright.Page | null) {
     super(page, 'ElementDiscovery');
@@ -74,49 +83,19 @@ export class ElementDiscovery extends DiagnosticBase {
   async findAlternativeElements(
     options: ElementDiscoveryOptions
   ): Promise<AlternativeElement[]> {
-    this.getPage();
+    const page = this.getPage();
     const { searchCriteria, maxResults = 10 } = options;
-    const alternatives: AlternativeElement[] = [];
 
     // Apply batch size limit for large searches
     const effectiveMaxResults = Math.min(maxResults, this.maxBatchSize);
 
     try {
-      // Search by text content
-      if (searchCriteria.text) {
-        const textMatches = await this.findByText(
-          searchCriteria.text,
-          effectiveMaxResults
-        );
-        alternatives.push(...textMatches);
-      }
-
-      // Search by ARIA role
-      if (searchCriteria.role) {
-        const roleMatches = await this.findByRole(
-          searchCriteria.role,
-          effectiveMaxResults
-        );
-        alternatives.push(...roleMatches);
-      }
-
-      // Search by tag name
-      if (searchCriteria.tagName) {
-        const tagMatches = await this.findByTagName(
-          searchCriteria.tagName,
-          effectiveMaxResults
-        );
-        alternatives.push(...tagMatches);
-      }
-
-      // Search by attributes
-      if (searchCriteria.attributes) {
-        const attributeMatches = await this.findByAttributes(
-          searchCriteria.attributes,
-          effectiveMaxResults
-        );
-        alternatives.push(...attributeMatches);
-      }
+      const alternatives = await this.searchRoots(
+        page,
+        searchCriteria,
+        effectiveMaxResults,
+        options.diveInIframes === true
+      );
 
       // Remove duplicates and sort by confidence
       const uniqueAlternatives = this.deduplicateAndSort(alternatives);
@@ -131,14 +110,121 @@ export class ElementDiscovery extends DiagnosticBase {
         'findAlternativeElements'
       );
       throw error;
+    } finally {
+      this.searchRoot = null;
     }
+  }
+
+  /**
+   * Search the top document, then each child frame when asked. The top document
+   * comes first, so its matches win ties in the sort.
+   */
+  private async searchRoots(
+    page: playwright.Page,
+    searchCriteria: SearchCriteria,
+    maxResults: number,
+    diveInIframes: boolean
+  ): Promise<AlternativeElement[]> {
+    const alternatives: AlternativeElement[] = [];
+    const frames = diveInIframes
+      ? page
+          .frames()
+          .filter((frame) => frame !== page.mainFrame())
+          .slice(0, MAX_SEARCHED_FRAMES)
+      : [];
+
+    this.searchRoot = page;
+    alternatives.push(
+      ...(await this.searchCurrentRoot(searchCriteria, maxResults))
+    );
+
+    // The frames share one search state, so they run one after the other.
+    await frames.reduce(async (previous, frame) => {
+      await previous;
+      this.searchRoot = frame;
+      try {
+        const found = await this.searchCurrentRoot(searchCriteria, maxResults);
+        if (found.length > 0) {
+          const label = await this.describeFrame(frame);
+          for (const alt of found) {
+            alt.frame = label;
+            alt.reason = `${alt.reason}, in frame ${label}`;
+          }
+          alternatives.push(...found);
+        }
+      } catch (frameError) {
+        // A frame that detaches during the search must not stop the others.
+        elementDiscoveryDebug('Frame search failed:', frameError);
+      }
+    }, Promise.resolve());
+    return alternatives;
+  }
+
+  private async searchCurrentRoot(
+    searchCriteria: SearchCriteria,
+    maxResults: number
+  ): Promise<AlternativeElement[]> {
+    const alternatives: AlternativeElement[] = [];
+
+    // Search by text content
+    if (searchCriteria.text) {
+      alternatives.push(
+        ...(await this.findByText(searchCriteria.text, maxResults))
+      );
+    }
+
+    // Search by ARIA role
+    if (searchCriteria.role) {
+      alternatives.push(
+        ...(await this.findByRole(searchCriteria.role, maxResults))
+      );
+    }
+
+    // Search by tag name
+    if (searchCriteria.tagName) {
+      alternatives.push(
+        ...(await this.findByTagName(searchCriteria.tagName, maxResults))
+      );
+    }
+
+    // Search by attributes
+    if (searchCriteria.attributes) {
+      alternatives.push(
+        ...(await this.findByAttributes(searchCriteria.attributes, maxResults))
+      );
+    }
+    return alternatives;
+  }
+
+  /** The frame or page that the running search looks in. */
+  private root(): playwright.Page | playwright.Frame {
+    return this.searchRoot ?? this.getPage();
+  }
+
+  /** A short quoted name of a frame: its name, id or title, else its URL. */
+  private async describeFrame(frame: playwright.Frame): Promise<string> {
+    let name = frame.name();
+    if (!name) {
+      try {
+        const owner = await frame.frameElement();
+        name =
+          (await owner.getAttribute('name')) ??
+          (await owner.getAttribute('id')) ??
+          (await owner.getAttribute('title')) ??
+          '';
+        await owner.dispose();
+      } catch {
+        name = '';
+      }
+    }
+    return JSON.stringify(name || frame.url());
   }
 
   private async findByText(
     text: string,
     maxResults: number
   ): Promise<AlternativeElement[]> {
-    const page = this.getPage();
+    const page = this.root();
     const strategies = this.getTextSearchStrategies(text);
     const alternatives: AlternativeElement[] = [];
 
@@ -153,7 +239,7 @@ export class ElementDiscovery extends DiagnosticBase {
   }
 
   private async processTextSearchStrategies(
-    page: playwright.Page,
+    page: playwright.Page | playwright.Frame,
     strategies: string[],
     text: string,
     alternatives: AlternativeElement[],
@@ -195,7 +281,7 @@ export class ElementDiscovery extends DiagnosticBase {
   }
 
   private async processTextStrategy(
-    page: playwright.Page,
+    page: playwright.Page | playwright.Frame,
     selector: string,
     text: string,
     alternatives: AlternativeElement[],
@@ -310,7 +396,7 @@ export class ElementDiscovery extends DiagnosticBase {
     role: string,
     maxResults: number
   ): Promise<AlternativeElement[]> {
-    const page = this.getPage();
+    const page = this.root();
     const alternatives: AlternativeElement[] = [];
 
     try {
@@ -363,7 +449,7 @@ export class ElementDiscovery extends DiagnosticBase {
     tagName: string,
     maxResults: number
   ): Promise<AlternativeElement[]> {
-    const page = this.getPage();
+    const page = this.root();
     const alternatives: AlternativeElement[] = [];
 
     try {
@@ -460,7 +546,7 @@ export class ElementDiscovery extends DiagnosticBase {
     totalFound: number,
     maxResults: number
   ): Promise<number> {
-    const page = this.getPage();
+    const page = this.root();
 
     try {
       const elements = await page.$$(`[${attrName}="${attrValue}"]`);
@@ -843,8 +929,10 @@ export class ElementDiscovery extends DiagnosticBase {
     const unique: AlternativeElement[] = [];
 
     for (const alt of alternatives) {
-      if (!seen.has(alt.selector)) {
-        seen.add(alt.selector);
+      // The same selector in two frames names two elements.
+      const key = `${alt.frame ?? ''}\u0000${alt.selector}`;
+      if (!seen.has(key)) {
+        seen.add(key);
         unique.push(alt);
       }
     }

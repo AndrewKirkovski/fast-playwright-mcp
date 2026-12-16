@@ -714,12 +714,15 @@ export class UnifiedDiagnosticSystem {
     );
   }
 
-  async findAlternativeElements(searchCriteria: {
-    text?: string;
-    role?: string;
-    tagName?: string;
-    attributes?: Record<string, string>;
-  }): Promise<OperationResult> {
+  async findAlternativeElements(
+    searchCriteria: {
+      text?: string;
+      role?: string;
+      tagName?: string;
+      attributes?: Record<string, string>;
+    },
+    options: { diveInIframes?: boolean } = {}
+  ): Promise<OperationResult> {
     await this.ensureInitialized();
     return this.executeOperation(
       'findAlternativeElements',
@@ -729,6 +732,7 @@ export class UnifiedDiagnosticSystem {
           originalSelector: '',
           searchCriteria,
           maxResults: 10,
+          diveInIframes: options.diveInIframes,
         })
     );
   }

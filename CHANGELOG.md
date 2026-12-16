@@ -20,6 +20,7 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
   any frame of the page, and `textGone` means gone from all frames.
 - **`browser_wait_for` takes `diveInIframes`** (default off), so that `text` and `textGone` also look
   in child frames.
+- **`browser_find_elements` can search inside frames.** The new `diveInIframes` option (same name as on the selector tools) adds every child `<iframe>`, up to 20, after the top document. The top document keeps priority on ties, each result from a frame names its frame in the reason, and the same selector in two frames gives two results. The result also tells you to pass `diveInIframes` to the tool that uses the selectors. Default is unchanged: only the top document is searched.
 - **`--cdp-launch` — drive a Windows browser from a server running inside WSL.** Playwright always
   launches Chromium with `--remote-debugging-pipe` and drives it over inherited file descriptors,
   which do not survive the WSL → Windows interop boundary, so `--executable-path` pointed at

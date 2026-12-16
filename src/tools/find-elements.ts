@@ -39,6 +39,7 @@ type OperationError = {
 import { UnifiedDiagnosticSystem } from '../diagnostics/unified-system.js';
 import { expectationSchema } from '../schemas/expectation.js';
 import type { Tab } from '../tab.js';
+import { diveInIframesSchema } from '../types/selectors.js';
 import { getErrorMessage } from '../utils/common-formatters.js';
 import {
   DiagnosticReportBuilder,
@@ -86,6 +87,7 @@ const findElementsSchema = z
       .optional()
       .default(500)
       .describe('Performance threshold in milliseconds for element discovery'),
+    diveInIframes: diveInIframesSchema,
     expectation: expectationSchema.optional(),
   })
   .describe('Find elements using multiple search criteria');
@@ -161,6 +163,8 @@ interface ElementAlternative {
   textContent: string;
   attributes: Record<string, string>;
   selector: string;
+  /** Set when the element is inside a child frame. */
+  frame?: string;
 }
 
 // Context class to manage state
@@ -216,7 +220,8 @@ async function findElementsWithUnifiedSystem(
   );
 
   const operationResult = (await context.unifiedSystem.findAlternativeElements(
-    context.searchCriteria
+    context.searchCriteria,
+    { diveInIframes: context.params.diveInIframes }
   )) as OperationResult;
 
   context.operationResult = operationResult;
@@ -238,6 +243,7 @@ async function findElementsWithLegacySystem(
     originalSelector: '',
     searchCriteria: context.searchCriteria,
     maxResults: context.maxResults,
+    diveInIframes: context.params.diveInIframes,
   });
 
   const alternatives = legacyResults.map((result) => ({
@@ -351,6 +357,13 @@ function formatElementResults(alternatives: ElementAlternative[]): string[] {
     if (index < alternatives.length - 1) {
       builder.addEmptyLine();
     }
+  }
+
+  if (alternatives.some((alt) => alt.frame)) {
+    builder.addEmptyLine();
+    builder.addLine(
+      'Some elements are inside frames. Set diveInIframes to true in the tool that uses their selectors.'
+    );
   }
 
   return builder.getSections();
