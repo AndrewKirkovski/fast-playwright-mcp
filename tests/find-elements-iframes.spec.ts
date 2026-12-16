@@ -4,6 +4,7 @@
 
 import { expect, test } from './fixtures.js';
 
+const SELECTOR_LINE = /Selector: (.+)/;
 const FRAME_A = `<button id='go' data-act='save'>Save in A</button>`;
 const FRAME_B = `<button id='go' data-act='save'>Save in B</button>`;
 
@@ -104,7 +105,7 @@ test('find_elements - a found selector works in a click with diveInIframes', asy
       diveInIframes: true,
     },
   });
-  const selector = /Selector: (.+)/.exec(textOf(found))?.[1]?.trim();
+  const selector = SELECTOR_LINE.exec(textOf(found))?.[1]?.trim();
   expect(selector).toBeTruthy();
   const click = await client.callTool({
     name: 'browser_click',
