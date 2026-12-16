@@ -144,23 +144,74 @@ export async function visibleInAnyFrame(
   }
 }
 
-/** Wait until no frame has a visible match. A frame that goes away has none. */
+/**
+ * Wait until no frame has a visible match. A frame that goes away has none. The
+ * text can move to another frame during the wait, so a last look at all frames
+ * decides.
+ */
 export async function goneFromAllFrames(
   page: playwright.Page,
   find: Find,
   timeout: number
 ): Promise<void> {
-  await Promise.all(
-    page.frames().map(async (frame) => {
-      try {
-        await firstVisible(find, frame).waitFor({ state: 'hidden', timeout });
-      } catch (error) {
-        if (frame === page.mainFrame() || isTimeout(error)) {
-          throw error;
+  const deadline = Date.now() + timeout;
+  const eachFrame = <T>(
+    ask: (match: playwright.Locator) => Promise<T>,
+    gone: T
+  ): Promise<T[]> =>
+    Promise.all(
+      page.frames().map(async (frame) => {
+        try {
+          return await ask(firstVisible(find, frame));
+        } catch (error) {
+          if (frame === page.mainFrame() || isTimeout(error)) {
+            throw error;
+          }
+          return gone;
         }
-      }
-    })
+      })
+    );
+  await eachFrame<void>(
+    (match) =>
+      match.waitFor({ state: 'hidden', timeout: Math.max(1, timeout) }),
+    undefined
   );
+  const counts = await eachFrame((match) => match.count(), 0);
+  if (counts.some((count) => count > 0)) {
+    await goneFromAllFrames(page, find, deadline - Date.now());
+  }
+}
+
+async function dialogOpens(tab: Tab, timeout: number): Promise<void> {
+  let end: () => void = () => {
+    // Replaced below
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const fail = (message: string, name: string) => () => {
+        const error = new Error(message);
+        error.name = name;
+        reject(error);
+      };
+      const timer = setTimeout(
+        fail('No dialog opened', 'TimeoutError'),
+        timeout
+      );
+      const onGone = fail('The page closed or crashed', 'Error');
+      const onModal = () => resolve();
+      tab.on('modalState', onModal);
+      tab.page.on('close', onGone);
+      tab.page.on('crash', onGone);
+      end = () => {
+        clearTimeout(timer);
+        tab.off('modalState', onModal);
+        tab.page.off('close', onGone);
+        tab.page.off('crash', onGone);
+      };
+    });
+  } finally {
+    end();
+  }
 }
 
 async function waitForPage(
@@ -198,27 +249,16 @@ async function waitForPage(
       });
       return;
     case 'dialog':
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          tab.off('modalState', onDialog);
-          const error = new Error('No dialog opened');
-          error.name = 'TimeoutError';
-          reject(error);
-        }, timeout);
-        const onDialog = () => {
-          clearTimeout(timer);
-          tab.off('modalState', onDialog);
-          resolve();
-        };
-        tab.on('modalState', onDialog);
-      });
+      await dialogOpens(tab, timeout);
       return;
     default:
       throw new Error('Unknown waitFor');
   }
 }
 
-/** The answer line for a condition that did not hold within the limit. */
-export function limitNote(spec: string): string {
-  return `Note: waitFor "${spec}" did not hold within its limit of ${TIMEOUTS.COMPLETION_LIMIT / 1000} s.`;
-}
+/** How the answer line goes on for a condition that did not hold. */
+export const OUTCOME_NOTES = {
+  limit: `did not hold within its limit of ${TIMEOUTS.COMPLETION_LIMIT / 1000} s.`,
+  interrupted:
+    'ended early, because a dialog or a file chooser opened and blocks the page.',
+} as const;
