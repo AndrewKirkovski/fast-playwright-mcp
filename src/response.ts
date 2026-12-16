@@ -9,8 +9,9 @@ import { mergeExpectations } from './schemas/expectation.js';
 import type { Tab, TabSnapshot } from './tab.js';
 import { renderModalStates } from './tab.js';
 import {
-  limitNote,
+  OUTCOME_NOTES,
   parseWaitFor,
+  type WaitCondition,
   waitForCondition,
 } from './tools/wait-condition.js';
 import type { DiffResult } from './types/diff.js';
@@ -36,7 +37,8 @@ export class Response {
   readonly toolName: string;
   readonly toolArgs: Record<string, unknown>;
   private _isError: boolean | undefined;
-  private _namedWaitDone = false;
+  // What the caller named in expectation.waitFor, until the wait is done.
+  private _namedWait: WaitCondition | undefined;
   // Static diff detector instance shared across all responses
   private static readonly diffDetector: ResponseDiffDetector =
     new ResponseDiffDetector();
@@ -53,6 +55,10 @@ export class Response {
     const actualExpectation =
       expectation || (toolArgs.expectation as ExpectationOptions | undefined);
     this._expectation = mergeExpectations(toolName, actualExpectation);
+    // A bad name fails here, before any tool or batch step acts.
+    this._namedWait = this._expectation.waitFor
+      ? parseWaitFor(this._expectation.waitFor)
+      : undefined;
   }
   addResult(result: string) {
     this._result.push(result);
@@ -96,21 +102,24 @@ export class Response {
    * the action itself worked.
    */
   async waitForNamed(): Promise<void> {
-    const spec = this._expectation.waitFor;
+    const condition = this._namedWait;
     const tab = this._context.currentTab();
     // An answer that is already an error has no state to wait for.
-    if (this._namedWaitDone || this._isError || !spec || !tab) {
+    if (this._isError || !condition || !tab) {
       return;
     }
-    this._namedWaitDone = true;
+    this._namedWait = undefined;
+    // A snapshot from before the wait shows the old state. `finish` takes a new one.
+    this._tabSnapshot = undefined;
+    const name = `Note: waitFor "${this._expectation.waitFor}"`;
     try {
-      const outcome = await waitForCondition(tab, parseWaitFor(spec));
-      if (outcome === 'limit') {
-        this.addResult(limitNote(spec));
+      const outcome = await waitForCondition(tab, condition);
+      if (outcome !== 'met') {
+        this.addResult(`${name} ${OUTCOME_NOTES[outcome]}`);
       }
     } catch (error) {
       this.addResult(
-        `Note: waitFor "${spec}" failed: ${(error instanceof Error ? error.message : String(error)).split('\n')[0]}`
+        `${name} failed: ${(error instanceof Error ? error.message : String(error)).split('\n')[0]}`
       );
     }
   }

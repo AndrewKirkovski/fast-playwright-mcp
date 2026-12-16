@@ -281,15 +281,19 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   /**
    * Wait for current navigation to complete (if any). The signal is the load
    * state of the page: it is already reached for a change inside the document
-   * (pushState, hash), so this returns at once then. TIMEOUTS.DEFAULT_PAGE_TIMEOUT
-   * is the limit for a load that does not end.
+   * (pushState, hash), so this returns at once then. TIMEOUTS.DEFAULT_PAGE_TIMEOUT,
+   * counted from the start of the page change, is the limit for a load that does
+   * not end.
    */
   async waitForNavigationComplete(): Promise<void> {
     if (!this._navigationState.isNavigating) {
       return;
     }
+    const elapsed = Date.now() - this._navigationState.lastNavigationStart;
     await this.page
-      .waitForLoadState('load', { timeout: TIMEOUTS.DEFAULT_PAGE_TIMEOUT })
+      .waitForLoadState('load', {
+        timeout: Math.max(1, TIMEOUTS.DEFAULT_PAGE_TIMEOUT - elapsed),
+      })
       .catch((error) => tabDebug('Navigation did not reach load:', error));
     this._navigationState.isNavigating = false;
   }

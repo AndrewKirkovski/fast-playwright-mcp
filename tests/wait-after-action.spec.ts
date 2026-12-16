@@ -558,3 +558,84 @@ test('click waits for a long chain of fast requests', async ({
 
   expect(JSON.stringify(result.content)).toContain('step 150');
 });
+
+test('an image that never comes holds a new page only for the load limit', async ({
+  client,
+  server,
+}) => {
+  setServerContent(server, '/', '<a href="/next">Go</a>');
+  setServerContent(
+    server,
+    '/next',
+    '<title>next page</title><img src="/never.png">'
+  );
+  server.route('/never.png', () => {
+    // No answer
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      selectors: [{ role: 'link', text: 'Go' }],
+      expectation: { includeSnapshot: true },
+    },
+  });
+
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  expect(JSON.stringify(result.content)).toContain('next page');
+});
+
+// Each field comes 4.5 seconds after the one before, within the limit of 5
+// seconds for an element. The form takes longer than the limit of the wait
+// after the action, which counts only from the end of the action.
+test('a long form still waits for the request of its last field', async ({
+  client,
+  server,
+}) => {
+  test.setTimeout(60_000);
+  setServerContent(
+    server,
+    '/',
+    `<script>
+      const add = (i) => {
+        const input = document.createElement('input');
+        input.id = 'f' + i;
+        input.oninput = () => {
+          if (i < 4) { setTimeout(add, 4500, i + 1); return; }
+          fetch('/save').then((r) => r.text()).then((t) => { document.title = t; });
+        };
+        document.body.append(input);
+      };
+      addEventListener('load', () => add(0));
+    </script>`
+  );
+  server.route('/save', (_req, res) => {
+    setTimeout(() => res.end('form saved'), 700);
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const result = await client.callTool({
+    name: 'browser_fill_form',
+    arguments: {
+      fields: [0, 1, 2, 3, 4].map((i) => ({
+        name: `field ${i}`,
+        type: 'textbox',
+        selectors: [{ css: `#f${i}` }],
+        value: 'x',
+      })),
+      expectation: { includeSnapshot: true },
+    },
+  });
+
+  const content = JSON.stringify(result.content);
+  expect(content).toContain('form saved');
+  expect(content).not.toContain('ended at its limit');
+});

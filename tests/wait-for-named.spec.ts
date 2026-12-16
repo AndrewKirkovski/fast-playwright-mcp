@@ -290,3 +290,122 @@ test('browser_wait_for looks in child frames only with diveInIframes', async ({
   const topOnly = await wait({ text: 'Only in the frame' });
   expect(topOnly.isError).toBe(true);
 });
+
+test('a bad waitFor stops a batch and a page change', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<button type="button" onclick="document.title += '+'">Go</button>`
+  );
+  const step = (waitFor?: string) => ({
+    tool: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+    ...(waitFor ? { expectation: { waitFor } } : {}),
+  });
+
+  const batch = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: { steps: [step('soon'), step()] },
+  });
+  expect(text(batch)).toContain('Invalid waitFor');
+
+  const navigate = await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: 'about:blank', expectation: { waitFor: 'soon' } },
+  });
+  expect(navigate.isError).toBe(true);
+  expect(text(navigate)).toContain('Invalid waitFor');
+
+  // Neither the second click nor the page change happened.
+  const title = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: '() => "title is " + document.title + "."' },
+  });
+  expect(text(title)).toContain('title is start.');
+});
+
+test('a short snapshot shows the page after the named wait', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<p>Saving</p><script>setTimeout(() => { document.querySelector('p').textContent = 'Saved'; }, ${LONG_DELAY})</script>`
+  );
+
+  const result = await client.callTool({
+    name: 'browser_snapshot',
+    arguments: {
+      expectation: {
+        includeSnapshot: true,
+        waitFor: 'text:Saved',
+        snapshotOptions: { maxLength: 1000 },
+      },
+    },
+  });
+
+  expect(text(result)).toContain('Saved');
+  expect(text(result)).not.toContain('Saving');
+});
+
+test('textGone follows a text that moves into a new frame', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<p>Loading</p><button type="button" onclick="setTimeout(() => {
+      const f = document.createElement('iframe'); f.srcdoc = '<p>Loading</p>';
+      f.onload = () => { document.querySelector('p').remove(); setTimeout(() => { f.remove(); document.title = 'ready'; }, ${DELAY}); };
+      document.body.append(f);
+    }, 500)">Go</button>`
+  );
+
+  await click(client, 'textGone:Loading');
+
+  const title = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: '() => "title is " + document.title + "."' },
+  });
+  expect(text(title)).toContain('title is ready.');
+});
+
+test('a dialog that ends a named wait shows in the answer', async ({
+  client,
+  server,
+}) => {
+  await open(
+    client,
+    server,
+    `<button type="button" onclick="setTimeout(() => alert('first'), 500)">Go</button>`
+  );
+
+  const result = await click(client, 'text:Saved');
+
+  expect(text(result)).toContain(
+    'ended early, because a dialog or a file chooser opened'
+  );
+});
+
+test('a page that closes ends the wait for a dialog', async ({
+  client,
+  server,
+}) => {
+  await open(client, server, '<p>Nothing</p>');
+  const start = Date.now();
+
+  const waiting = client.callTool({
+    name: 'browser_wait_for',
+    arguments: { expectation: { waitFor: 'dialog' } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await client.callTool({ name: 'browser_tab_close', arguments: {} });
+  await waiting;
+
+  expect(Date.now() - start).toBeLessThan(8000);
+});

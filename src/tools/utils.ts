@@ -31,7 +31,8 @@ const pagesWithoutFrames = new WeakSet<playwright.Page>();
  * Wait until what an action started has ended, then return the result of the
  * action. The end is a signal, never a time:
  * - no request that the page waits for is running (see AWAITED_TYPES),
- * - a page change that started has loaded,
+ * - a page change that started has loaded (its images for at most
+ *   TIMEOUTS.LOAD_STATE_TIMEOUT),
  * - and the page had one more render opportunity (two animation frames) to
  *   react to the last answer, in which it started nothing new. A request that
  *   starts and ends inside that time counts too: its answer can start the next.
@@ -80,7 +81,7 @@ class ActionWatch {
     // Replaced in the constructor
   };
   private readonly untilStopped: Promise<'stopped'>;
-  private readonly limit: ReturnType<typeof setTimeout>;
+  private limit: ReturnType<typeof setTimeout> | undefined;
 
   constructor(tab: Tab) {
     this.tab = tab;
@@ -98,11 +99,6 @@ class ActionWatch {
     page.on('close', this.onGone);
     page.on('crash', this.onGone);
     tab.on('modalState', this.onGone);
-    this.limit = setTimeout(() => {
-      this.limitReached = true;
-      this.stillRunning = this.describeRunning();
-      this.stop();
-    }, TIMEOUTS.COMPLETION_LIMIT);
   }
 
   dispose(): void {
@@ -121,6 +117,13 @@ class ActionWatch {
   }
 
   async untilQuiet(): Promise<void> {
+    // The limit counts from the end of the action. An action can take longer
+    // itself, for example a form whose fields appear one after the other.
+    this.limit = setTimeout(() => {
+      this.limitReached = true;
+      this.stillRunning = this.describeRunning();
+      this.stop();
+    }, TIMEOUTS.COMPLETION_LIMIT);
     await this.untilQuietStep();
     if (this.limitReached) {
       this.tab.addNote(
@@ -234,7 +237,7 @@ class ActionWatch {
       request.isNavigationRequest() &&
       (status === 204 || status === 205 || attachment)
     ) {
-      this.uncommitted.clear();
+      this.uncommitted.delete(request);
       this.settle();
     }
   };
@@ -260,11 +263,13 @@ class ActionWatch {
       this.settle();
       return;
     }
-    // Resolves at once for a change inside the document (pushState, hash).
+    // Resolves at once for a change inside the document (pushState, hash). An
+    // image that never comes holds back 'load'. The page works without it, so
+    // the limit is the one of browser_navigate.
     this.started++;
     this.loads++;
     this.page
-      .waitForLoadState('load', { timeout: TIMEOUTS.COMPLETION_LIMIT })
+      .waitForLoadState('load', { timeout: TIMEOUTS.LOAD_STATE_TIMEOUT })
       .catch((error) => toolsUtilsDebug('Load state failed:', error))
       .finally(() => {
         this.loads--;
