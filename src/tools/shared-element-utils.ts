@@ -61,11 +61,16 @@ export async function handleSnapshotExpectation(
   expectation:
     | {
         includeSnapshot?: boolean;
+        waitFor?: string;
         snapshotOptions?: { selector?: string; maxLength?: number };
       }
     | undefined,
   response: Response
 ): Promise<void> {
+  // What the caller named comes first: the snapshot shows the state after it.
+  if (expectation?.waitFor) {
+    await response.waitForNamed();
+  }
   if (expectation?.includeSnapshot) {
     const { selector, maxLength } = expectation.snapshotOptions ?? {};
     const newSnapshot =

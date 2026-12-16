@@ -8,7 +8,7 @@ const wait = defineTool({
     name: 'browser_wait_for',
     title: 'Wait for',
     description:
-      'Wait for text to appear or disappear or a specified time to pass',
+      'Wait for text to appear or disappear, a time to pass, or expectation.waitFor',
     inputSchema: z.object({
       time: z.number().optional().describe('Wait time in seconds'),
       text: z.string().optional(),
@@ -18,8 +18,17 @@ const wait = defineTool({
     type: 'readOnly',
   },
   handle: async (context, params, response) => {
-    if (!(params.text || params.textGone || params.time)) {
-      throw new Error('Either time, text or textGone must be provided');
+    if (
+      !(
+        params.text ||
+        params.textGone ||
+        params.time ||
+        params.expectation?.waitFor
+      )
+    ) {
+      throw new Error(
+        'Either time, text, textGone or expectation.waitFor must be provided'
+      );
     }
 
     if (params.time) {
@@ -50,7 +59,7 @@ const wait = defineTool({
       await locator.waitFor({ state: 'visible' });
     }
     response.addResult(
-      `Waited for ${params.text ?? params.textGone ?? params.time}`
+      `Waited for ${params.text ?? params.textGone ?? params.time ?? params.expectation?.waitFor}`
     );
     response.setIncludeSnapshot();
   },

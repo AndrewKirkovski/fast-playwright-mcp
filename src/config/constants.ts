@@ -8,6 +8,9 @@
 export const TIMEOUTS = {
   // Page operations
   DEFAULT_PAGE_TIMEOUT: 5000,
+  // The limit for what the caller named with `expectation.waitFor`, and for the
+  // wait after an action.
+  COMPLETION_LIMIT: 15_000,
   LOAD_STATE_TIMEOUT: 5000,
   NETWORK_IDLE_TIMEOUT: 2000,
   STABILITY_TIMEOUT: 3000,

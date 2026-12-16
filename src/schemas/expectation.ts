@@ -32,6 +32,12 @@ export const expectationSchema = z
     includeDownloads: z.boolean().optional().default(false),
     includeTabs: z.boolean().optional().default(false),
     includeCode: z.boolean().optional().default(false),
+    waitFor: z
+      .string()
+      .optional()
+      .describe(
+        'After the action wait for text:X, textGone:X, element:SEL, url:PART or dialog'
+      ),
     snapshotOptions: z
       .object({
         selector: z
@@ -81,7 +87,11 @@ export type ExpectationOptions = z.infer<typeof expectationSchema>;
 type RequiredExpectationBase = Required<
   Omit<
     NonNullable<ExpectationOptions>,
-    'snapshotOptions' | 'consoleOptions' | 'imageOptions' | 'diffOptions'
+    | 'snapshotOptions'
+    | 'consoleOptions'
+    | 'imageOptions'
+    | 'diffOptions'
+    | 'waitFor'
   >
 >;
 
@@ -197,6 +207,7 @@ export function mergeExpectations(
       userExpectation.includeDownloads ?? defaults.includeDownloads,
     includeTabs: userExpectation.includeTabs ?? defaults.includeTabs,
     includeCode: userExpectation.includeCode ?? defaults.includeCode,
+    waitFor: userExpectation.waitFor,
     snapshotOptions: userExpectation.snapshotOptions,
     consoleOptions: userExpectation.consoleOptions,
     imageOptions: userExpectation.imageOptions,

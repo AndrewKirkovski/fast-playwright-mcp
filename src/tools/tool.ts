@@ -5,6 +5,7 @@ import type { Context } from '../context.js';
 import type { ToolSchema } from '../mcp/server.js';
 import type { Response } from '../response.js';
 import type { Tab } from '../tab.js';
+import { parseWaitFor } from './wait-condition.js';
 export type FileUploadModalState = {
   type: 'fileChooser';
   description: string;
@@ -73,6 +74,9 @@ export function defineTabTool<Input extends z.ZodType>(
             tab.modalStatesMarkdown().join('\n')
         );
       } else {
+        if (!checkWaitFor(params, response)) {
+          return;
+        }
         try {
           return await tool.handle(tab, params, response);
         } finally {
@@ -85,4 +89,20 @@ export function defineTabTool<Input extends z.ZodType>(
       }
     },
   };
+}
+
+// A bad `expectation.waitFor` must fail before the action, not after it.
+function checkWaitFor(params: unknown, response: Response): boolean {
+  const waitFor = (params as { expectation?: { waitFor?: string } } | undefined)
+    ?.expectation?.waitFor;
+  if (!waitFor) {
+    return true;
+  }
+  try {
+    parseWaitFor(waitFor);
+    return true;
+  } catch (error) {
+    response.addError(error instanceof Error ? error.message : String(error));
+    return false;
+  }
 }

@@ -119,10 +119,13 @@ test('prompt dialog', async ({ client, server }) => {
 test('alert dialog w/ race', async ({ client, server }) => {
   await setupDialogTest(client, server, HTML_TEMPLATES.DELAYED_ALERT_BUTTON());
 
+  // The dialog opens by a timer of the page, which sends no signal. The caller
+  // names the dialog.
   await clickButtonAndExpectModal(
     client,
     DIALOG_EXPECTATIONS.ALERT_MODAL('Alert'),
-    DIALOG_EXPECTATIONS.BUTTON_CLICKED('Button').code
+    DIALOG_EXPECTATIONS.BUTTON_CLICKED('Button').code,
+    'dialog'
   );
 
   await handleDialogAndExpectState(

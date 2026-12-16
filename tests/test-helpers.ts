@@ -1102,10 +1102,13 @@ export async function setupDialogTest(
 export async function clickButtonAndExpectModal(
   client: Client,
   expectedModalState: Record<string, unknown>,
-  expectedCode?: string
+  expectedCode?: string,
+  // What the caller names for a dialog that a page timer opens after the click.
+  waitFor?: string
 ): Promise<CallToolResponse> {
   const result = await callTool(client, 'browser_click', {
     selectors: [{ ref: 'e2' }],
+    ...(waitFor ? { expectation: { waitFor } } : {}),
   });
 
   const expectedResponse: Record<string, unknown> = {

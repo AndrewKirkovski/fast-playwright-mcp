@@ -8,6 +8,11 @@ import type { ExpectationOptions } from './schemas/expectation.js';
 import { mergeExpectations } from './schemas/expectation.js';
 import type { Tab, TabSnapshot } from './tab.js';
 import { renderModalStates } from './tab.js';
+import {
+  limitNote,
+  parseWaitFor,
+  waitForCondition,
+} from './tools/wait-condition.js';
 import type { DiffResult } from './types/diff.js';
 import { filterConsoleMessages } from './utils/console-filter.js';
 import { processImage } from './utils/image-processor.js';
@@ -28,6 +33,7 @@ export class Response {
   readonly toolName: string;
   readonly toolArgs: Record<string, unknown>;
   private _isError: boolean | undefined;
+  private _namedWaitDone = false;
   // Static diff detector instance shared across all responses
   private static readonly diffDetector: ResponseDiffDetector =
     new ResponseDiffDetector();
@@ -79,7 +85,34 @@ export class Response {
   setTabSnapshot(snapshot: TabSnapshot) {
     this._tabSnapshot = snapshot;
   }
+  /**
+   * Wait for what the caller named in `expectation.waitFor`, once. Tools that
+   * take their snapshot inside the handler call this first, after the action
+   * ended. `finish` calls it for every other tool. A condition that does not
+   * hold within the limit adds one line to the result, and the answer goes on:
+   * the action itself worked.
+   */
+  async waitForNamed(): Promise<void> {
+    const spec = this._expectation.waitFor;
+    const tab = this._context.currentTab();
+    // An answer that is already an error has no state to wait for.
+    if (this._namedWaitDone || this._isError || !spec || !tab) {
+      return;
+    }
+    this._namedWaitDone = true;
+    try {
+      const outcome = await waitForCondition(tab, parseWaitFor(spec));
+      if (outcome === 'limit') {
+        this.addResult(limitNote(spec));
+      }
+    } catch (error) {
+      this.addResult(
+        `Note: waitFor "${spec}" failed: ${(error instanceof Error ? error.message : String(error)).split('\n')[0]}`
+      );
+    }
+  }
   async finish() {
+    await this.waitForNamed();
     // All the async snapshotting post-action is happening here.
     // Everything below should race against modal states.
     // Expectation settings take priority over legacy setIncludeSnapshot calls
