@@ -173,3 +173,267 @@ for (const { name: change, html } of pageChanges) {
     });
   }
 }
+
+// The wait after an action has no fixed time. The old wait cost at least one
+// second for each action, so ten actions in a row cannot end before ten seconds.
+test('ten clicks in a row pay no fixed wait', async ({ client, server }) => {
+  setServerContent(server, '/', '<button type="button">Go</button>');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: {
+      steps: Array.from({ length: 10 }, () => ({
+        tool: 'browser_click',
+        arguments: { selectors: [{ css: 'button' }] },
+      })),
+    },
+  });
+
+  expect(result.isError).toBeFalsy();
+  expect(Date.now() - start).toBeLessThan(9000);
+});
+
+// A request that gets no answer holds the wait to its limit of 15 seconds. The
+// answer says that in one line and names what still ran, without the query.
+test('a request without an answer ends at the limit and the answer says so', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<button type="button" onclick="fetch('/hang?secret=1')">Go</button>`
+  );
+  server.route('/hang?secret=1', () => {
+    // No answer
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+  });
+
+  expect(result.isError).toBeFalsy();
+  const text = JSON.stringify(result.content);
+  expect(text).toContain(
+    'the wait after the action ended at its limit of 15 s'
+  );
+  expect(text).toContain('Still running: GET ');
+  expect(text).toContain('/hang');
+  expect(text).not.toContain('secret');
+});
+
+test('a page that sends requests all the time ends at the limit and names them', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<button type="button" onclick="setInterval(() => fetch('/poll'), 20)">Go</button>`
+  );
+  server.route('/poll', (_req, res) => {
+    setTimeout(() => res.end('ok'), 200);
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+  });
+
+  expect(result.isError).toBeFalsy();
+  const text = JSON.stringify(result.content);
+  expect(text).toContain(
+    'the wait after the action ended at its limit of 15 s'
+  );
+  expect(text).toContain('/poll');
+});
+
+test('an open WebSocket does not hold the wait', async ({ client, server }) => {
+  const { WebSocketServer } = await import('ws');
+  const sockets = new WebSocketServer({ noServer: true });
+  (
+    server as unknown as {
+      _server: {
+        on: (
+          event: string,
+          handler: (req: unknown, socket: unknown, head: unknown) => void
+        ) => void;
+      };
+    }
+  )._server.on('upgrade', (req, socket, head) => {
+    sockets.handleUpgrade(req as never, socket as never, head as never, (ws) =>
+      ws.send('hello')
+    );
+  });
+  setServerContent(
+    server,
+    '/',
+    `<title>old</title><button type="button" onclick="const ws = new WebSocket('ws://' + location.host + '/socket'); ws.onmessage = () => { document.title = 'socket'; }">Go</button>`
+  );
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+  });
+
+  expect(result.isError).toBeFalsy();
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  expect(JSON.stringify(result.content)).not.toContain('ended at its limit');
+  sockets.close();
+});
+
+test('a long download does not hold the wait', async ({ client, server }) => {
+  setServerContent(
+    server,
+    '/',
+    `<a id="get" href="/file.bin" download>Get</a>`
+  );
+  server.route('/file.bin', (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-disposition': 'attachment; filename="file.bin"',
+    });
+    // Starts the download and keeps it open for longer than the limit.
+    res.write('x');
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ css: '#get' }] },
+  });
+
+  expect(result.isError).toBeFalsy();
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  expect(JSON.stringify(result.content)).not.toContain('ended at its limit');
+});
+
+test('a dialog that opens during the wait ends it', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<button type="button" onclick="fetch('/hang'); setTimeout(() => alert('late'), 300)">Go</button>`
+  );
+  server.route('/hang', () => {
+    // No answer
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+  });
+
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  const text = JSON.stringify(result.content);
+  expect(text).toContain('dialog with message \\"late\\"');
+  expect(text).not.toContain('ended at its limit');
+});
+
+// No animation frames: a hidden or covered tab, or an engine that draws
+// nothing, does not run requestAnimationFrame. The wait must not hang there.
+for (const [name, patch] of [
+  [
+    'a hidden page',
+    `() => { Object.defineProperty(document, 'hidden', { get: () => true }); window.requestAnimationFrame = () => 0; }`,
+  ],
+  [
+    'a page that draws no frames',
+    '() => { window.requestAnimationFrame = () => 0; }',
+  ],
+] as const) {
+  test(`click returns on ${name}`, async ({ client, server }) => {
+    setServerContent(
+      server,
+      '/',
+      `<title>old</title><button type="button" onclick="document.title = 'clicked'">Go</button>`
+    );
+    await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.PREFIX },
+    });
+    await client.callTool({
+      name: 'browser_evaluate',
+      arguments: { function: patch },
+    });
+
+    const first = await client.callTool({
+      name: 'browser_click',
+      arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+    });
+    const start = Date.now();
+    const second = await client.callTool({
+      name: 'browser_click',
+      arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+    });
+
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(JSON.stringify(second.content)).toContain(
+      '- **Page Title:** clicked'
+    );
+    expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  });
+}
+
+test('a page that closes during the wait ends it', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<button type="button" onclick="fetch('/hang')">Go</button>`
+  );
+  server.route('/hang', () => {
+    // No answer
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const start = Date.now();
+  const click = client.callTool({
+    name: 'browser_click',
+    arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+  });
+  // The request is on its way once the click has started.
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await client.callTool({ name: 'browser_tab_close', arguments: {} });
+  const result = await click;
+
+  // The wait ended with the page, long before its limit of 15 seconds.
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  expect(JSON.stringify(result.content)).not.toContain('ended at its limit');
+});

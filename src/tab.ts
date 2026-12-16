@@ -147,6 +147,14 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     );
   }
 
+  /**
+   * Add a one-line note for the answer of the running tool: a limit that was
+   * reached, or a frame match. Same buffer as the iframe notices, same drain.
+   */
+  addNote(note: string): void {
+    this._frameNotices.add(note);
+  }
+
   /** Return and clear accumulated iframe-match notices (drained per tool call). */
   drainFrameNotices(): string[] {
     if (this._frameNotices.size === 0) {
