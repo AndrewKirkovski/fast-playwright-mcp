@@ -56,6 +56,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     finished: boolean;
     outputFile: string;
   }[] = [];
+  private readonly _downloadRegistrations = new Set<Promise<unknown>>();
   private readonly _customRefMappings: Map<string, string> = new Map();
   private _customRefCounter = 0;
   private readonly _selectorResolver: SelectorResolver;
@@ -65,7 +66,6 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private readonly _navigationState: {
     isNavigating: boolean;
     lastNavigationStart: number;
-    navigationPromise?: Promise<void>;
   } = {
     isNavigating: false,
     lastNavigationStart: 0,
@@ -102,10 +102,15 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     });
     page.on('dialog', (dialog) => this._dialogShown(dialog));
     page.on('download', (download) => {
-      this._downloadStarted(download).catch((error) => {
-        // Intentionally ignore download errors to prevent crashing
-        tabDebug('Download error ignored:', error);
-      });
+      const registered = this._registerDownload(download);
+      this._downloadRegistrations.add(registered);
+      registered
+        .then(() => this._downloadStarted(download, registered))
+        .catch((error) => {
+          // Intentionally ignore download errors to prevent crashing
+          tabDebug('Download error ignored:', error);
+        })
+        .finally(() => this._downloadRegistrations.delete(registered));
     });
 
     // Navigation state tracking
@@ -186,13 +191,24 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       dialog,
     });
   }
-  private async _downloadStarted(download: playwright.Download) {
+  // The entry of a download exists once its output file is named. A caller
+  // that needs to know the download is listed waits for this promise.
+  private async _registerDownload(
+    download: playwright.Download
+  ): Promise<(typeof this._downloads)[number]> {
     const entry = {
       download,
       finished: false,
       outputFile: await this.context.outputFile(download.suggestedFilename()),
     };
     this._downloads.push(entry);
+    return entry;
+  }
+  private async _downloadStarted(
+    download: playwright.Download,
+    registered: Promise<(typeof this._downloads)[number]>
+  ) {
+    const entry = await registered;
     await download.saveAs(entry.outputFile);
     entry.finished = true;
   }
@@ -241,38 +257,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private _handleNavigationStart(): void {
     this._navigationState.isNavigating = true;
     this._navigationState.lastNavigationStart = Date.now();
-
-    // Create a promise that resolves when navigation completes
-    this._navigationState.navigationPromise = this._createNavigationPromise();
   }
 
   private _handleNavigationComplete(): void {
     this._navigationState.isNavigating = false;
-  }
-
-  private _createNavigationPromise(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      const checkComplete = () => {
-        if (!this._navigationState.isNavigating) {
-          resolve();
-          return;
-        }
-
-        // Timeout after configured duration
-        if (
-          Date.now() - this._navigationState.lastNavigationStart >
-          getNavigationTimeouts().navigationTimeout
-        ) {
-          this._navigationState.isNavigating = false;
-          resolve();
-          return;
-        }
-
-        setTimeout(checkComplete, getNavigationTimeouts().checkInterval);
-      };
-
-      setTimeout(checkComplete, getNavigationTimeouts().checkInterval);
-    });
   }
 
   /**
@@ -291,12 +279,19 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   /**
-   * Wait for current navigation to complete (if any)
+   * Wait for current navigation to complete (if any). The signal is the load
+   * state of the page: it is already reached for a change inside the document
+   * (pushState, hash), so this returns at once then. TIMEOUTS.DEFAULT_PAGE_TIMEOUT
+   * is the limit for a load that does not end.
    */
   async waitForNavigationComplete(): Promise<void> {
-    if (this._navigationState.navigationPromise) {
-      await this._navigationState.navigationPromise;
+    if (!this._navigationState.isNavigating) {
+      return;
     }
+    await this.page
+      .waitForLoadState('load', { timeout: TIMEOUTS.DEFAULT_PAGE_TIMEOUT })
+      .catch((error) => tabDebug('Navigation did not reach load:', error));
+    this._navigationState.isNavigating = false;
   }
 
   async navigate(url: string) {
@@ -323,8 +318,8 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       if (!download) {
         throw e;
       }
-      // Make sure other "download" listeners are notified first.
-      await new Promise((resolve) => setTimeout(resolve, TIMEOUTS.SHORT_DELAY));
+      // The download is listed once its entry exists. That is the signal.
+      await Promise.allSettled([...this._downloadRegistrations]);
       return;
     }
     // Cap load event to 5 seconds, the page is operational at this point.
@@ -506,9 +501,6 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     }
     return result;
   }
-  private _javaScriptBlocked(): boolean {
-    return this._modalStates.some((state) => state.type === 'dialog');
-  }
   private async _raceAgainstModalStates(
     action: () => Promise<void>
   ): Promise<ModalState[]> {
@@ -646,19 +638,6 @@ export class Tab extends EventEmitter<TabEventsInterface> {
 
     return results;
   }
-
-  async waitForTimeout(time: number) {
-    if (this._javaScriptBlocked()) {
-      await new Promise((f) => setTimeout(f, time));
-      return;
-    }
-    await callOnPageNoTrace(this.page, (page) => {
-      return page.evaluate(
-        (timeout) => new Promise((f) => setTimeout(f, timeout)),
-        time
-      );
-    });
-  }
 }
 export type ConsoleMessage = {
   type: ReturnType<playwright.ConsoleMessage['type']> | undefined;
@@ -706,8 +685,6 @@ const tabSymbol = Symbol('tabSymbol');
 
 function getNavigationTimeouts() {
   return {
-    navigationTimeout: TIMEOUTS.DEFAULT_PAGE_TIMEOUT,
-    checkInterval: 100,
     staleTimeout: 10_000,
   };
 }

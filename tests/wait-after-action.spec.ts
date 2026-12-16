@@ -198,6 +198,40 @@ test('ten clicks in a row pay no fixed wait', async ({ client, server }) => {
   expect(Date.now() - start).toBeLessThan(9000);
 });
 
+// A change inside the document (pushState, hash) sends a navigation event and
+// never a load event. A snapshot that waited for that load stood for five
+// seconds.
+test('a snapshot after a same-document page change does not wait for a load', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<title>old</title><button type="button" onclick="history.pushState({}, '', '/route'); document.title = 'route'">Go</button>`
+  );
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+  await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      selectors: [{ role: 'button', text: 'Go' }],
+      expectation: { includeSnapshot: false },
+    },
+  });
+
+  const start = Date.now();
+  const result = await client.callTool({
+    name: 'browser_snapshot',
+    arguments: {},
+  });
+
+  expect(JSON.stringify(result.content)).toContain('- **Page Title:** route');
+  expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT / 2);
+});
+
 // A request that gets no answer holds the wait to its limit of 15 seconds. The
 // answer says that in one line and names what still ran, without the query.
 test('a request without an answer ends at the limit and the answer says so', async ({

@@ -20,6 +20,9 @@ import { responseDebug } from './utils/log.js';
 import { TextReportBuilder } from './utils/report-builder.js';
 import { ResponseDiffDetector } from './utils/response-diff-detector.js';
 
+// A snapshot is tried again when the page changes under it.
+const MAX_SNAPSHOT_ATTEMPTS = 3;
+
 export class Response {
   private readonly _result: string[] = [];
   private readonly _code: string[] = [];
@@ -427,22 +430,11 @@ export class Response {
     return ['### Console Messages', ...messageLines].join('\n');
   }
 
-  private _getNavigationRetryConfig() {
-    return {
-      maxRetries: 3,
-      retryDelay: TIMEOUTS.RETRY_DELAY,
-      stabilityTimeout: TIMEOUTS.STABILITY_TIMEOUT,
-      evaluationTimeout: 200,
-    } as const;
-  }
-
   private async _captureSnapshotWithNavigationHandling(): Promise<void> {
     const currentTab = this._context.currentTabOrDie();
-    const { maxRetries } = this._getNavigationRetryConfig();
-
     await this._executeWithRetry(
       () => this._performSnapshotCapture(currentTab),
-      maxRetries
+      MAX_SNAPSHOT_ATTEMPTS
     );
   }
 
@@ -470,7 +462,6 @@ export class Response {
         error,
         attempt,
         maxRetries,
-        this._getNavigationRetryConfig().retryDelay,
         this._context.currentTabOrDie()
       );
       if (!shouldRetry) {
@@ -482,14 +473,12 @@ export class Response {
   }
 
   private async _performSnapshotCapture(tab: Tab): Promise<void> {
-    await this._handleNavigationIfNeeded(tab);
-    await this._attemptSnapshotCapture(tab);
-  }
-
-  private async _handleNavigationIfNeeded(tab: Tab): Promise<void> {
-    if (await this._isPageNavigating(tab)) {
-      await this._waitForNavigationStability(tab);
+    // A page change that is still loading is the one signal the snapshot waits
+    // for. For a change inside the document this returns at once.
+    if (typeof tab.isNavigating === 'function' && tab.isNavigating()) {
+      await tab.waitForNavigationComplete();
     }
+    await this._attemptSnapshotCapture(tab);
   }
 
   private async _attemptSnapshotCapture(tab: Tab): Promise<void> {
@@ -508,13 +497,12 @@ export class Response {
     error: unknown,
     attempt: number,
     maxRetries: number,
-    retryDelay: number,
     tab: Tab
   ): Promise<boolean> {
     const errorMessage = (error as Error)?.message ?? '';
 
     if (this._isRecoverableError(errorMessage) && attempt < maxRetries) {
-      await this._delayRetry(retryDelay, attempt);
+      await this._waitForNewDocument(tab);
       return true;
     }
 
@@ -534,11 +522,18 @@ export class Response {
     return recoverableErrors.some((err) => errorMessage.includes(err));
   }
 
-  private async _delayRetry(
-    retryDelay: number,
-    attempt: number
-  ): Promise<void> {
-    await new Promise((resolve) => setTimeout(resolve, retryDelay * attempt));
+  // The context of the page went away because the page changed. The next try
+  // starts when the new document is ready to read: that is the signal, and
+  // TIMEOUTS.STABILITY_TIMEOUT the limit for a document that does not come. A
+  // closed page rejects at once.
+  private async _waitForNewDocument(tab: Tab): Promise<void> {
+    await tab.page
+      .waitForLoadState('domcontentloaded', {
+        timeout: TIMEOUTS.STABILITY_TIMEOUT,
+      })
+      .catch((error) =>
+        responseDebug('No new document before the next try:', error)
+      );
   }
 
   private async _handleFinalFailure(tab: Tab): Promise<void> {
@@ -547,148 +542,6 @@ export class Response {
     } catch (error) {
       responseDebug('Failed to capture basic snapshot:', error);
       this._tabSnapshot = undefined;
-    }
-  }
-
-  private async _isPageNavigating(tab: Tab): Promise<boolean> {
-    try {
-      // Check Tab's internal navigation state first
-      if (this._hasInternalNavigationState(tab)) {
-        return (tab as { isNavigating: () => boolean }).isNavigating();
-      }
-
-      // Race condition: evaluate navigation state with timeout
-      const navigationState = await this._evaluateNavigationState(tab);
-      return this._isNavigationInProgress(navigationState);
-    } catch (error) {
-      responseDebug('Navigation check failed (assuming in progress):', error);
-      return true;
-    }
-  }
-
-  private _hasInternalNavigationState(tab: Tab): boolean {
-    return (
-      'isNavigating' in tab &&
-      typeof (tab as { isNavigating?: () => boolean }).isNavigating ===
-        'function'
-    );
-  }
-
-  private async _evaluateNavigationState(
-    tab: Tab
-  ): Promise<[string | null, boolean | null]> {
-    return (await Promise.race([
-      tab.page
-        .evaluate(() => [
-          document.readyState,
-          (window as { performance?: { timing?: { loadEventEnd?: number } } })
-            .performance?.timing?.loadEventEnd === 0,
-        ])
-        .catch(() => [null, null]),
-      new Promise<[null, null]>((resolve) =>
-        setTimeout(
-          () => resolve([null, null]),
-          this._getNavigationRetryConfig().evaluationTimeout
-        )
-      ),
-    ])) as [string | null, boolean | null];
-  }
-
-  private _isNavigationInProgress(
-    state: [string | null, boolean | null]
-  ): boolean {
-    const [readyState, isLoading] = state;
-    return readyState === 'loading' || isLoading === true;
-  }
-
-  private async _waitForNavigationStability(tab: Tab): Promise<void> {
-    // Try built-in navigation completion first
-    if (await this._tryBuiltInNavigationCompletion(tab)) {
-      return;
-    }
-
-    // Fall back to manual stability checking
-    await this._performManualStabilityCheck(tab);
-  }
-
-  private async _tryBuiltInNavigationCompletion(tab: Tab): Promise<boolean> {
-    if (!this._hasNavigationCompletionMethod(tab)) {
-      return false;
-    }
-
-    try {
-      await (
-        tab as { waitForNavigationComplete: () => Promise<void> }
-      ).waitForNavigationComplete();
-      return true;
-    } catch (error) {
-      responseDebug('Tab navigation completion failed:', error);
-      return false;
-    }
-  }
-
-  private _hasNavigationCompletionMethod(tab: Tab): boolean {
-    return (
-      'waitForNavigationComplete' in tab &&
-      typeof (tab as { waitForNavigationComplete?: () => Promise<void> })
-        .waitForNavigationComplete === 'function'
-    );
-  }
-
-  private async _performManualStabilityCheck(tab: Tab): Promise<void> {
-    const { stabilityTimeout } = this._getNavigationRetryConfig();
-    const startTime = Date.now();
-
-    await this._performStabilityCheckRecursive(
-      tab,
-      startTime,
-      stabilityTimeout
-    );
-  }
-
-  private async _performStabilityCheckRecursive(
-    tab: Tab,
-    startTime: number,
-    stabilityTimeout: number
-  ): Promise<void> {
-    if (Date.now() - startTime >= stabilityTimeout) {
-      return;
-    }
-
-    if (await this._checkPageStability(tab)) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      return;
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    await this._performStabilityCheckRecursive(
-      tab,
-      startTime,
-      stabilityTimeout
-    );
-  }
-
-  private async _checkPageStability(tab: Tab): Promise<boolean> {
-    try {
-      await tab.page.waitForLoadState('load', {
-        timeout: TIMEOUTS.MEDIUM_DELAY,
-      });
-      await tab.page
-        .waitForLoadState('networkidle', { timeout: TIMEOUTS.SHORT_DELAY })
-        .catch((error) => {
-          // Ignore networkidle timeout as it's not critical for stability check
-          responseDebug(
-            'networkidle timeout ignored during stability check:',
-            error
-          );
-        });
-
-      return await tab.page
-        .evaluate(() => document.readyState === 'complete')
-        .catch(() => false);
-    } catch (error) {
-      responseDebug('Page stability check failed (retrying):', error);
-      return false;
     }
   }
 
