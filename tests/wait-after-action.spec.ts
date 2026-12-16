@@ -19,6 +19,11 @@ const cases = [
     title: 'failed',
   },
   {
+    name: 'a request whose answer the page never reads',
+    script: `fetch('/unread').then(() => { document.title = 'sent'; })`,
+    title: 'sent',
+  },
+  {
     name: 'an event stream that stays open',
     script: `new EventSource('/stream').onmessage = e => { document.title = e.data; }`,
     title: 'streamed',
@@ -35,6 +40,13 @@ for (const { name, script, title } of cases) {
     server.route('/answer', (_req, res) => {
       // Slow enough that the click itself is over before the answer arrives.
       setTimeout(() => res.end('answered'), 500);
+    });
+    server.route('/unread', (_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      });
+      res.end('{}');
     });
     server.route('/broken', (req) => {
       req.socket.destroy();

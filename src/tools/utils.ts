@@ -47,11 +47,18 @@ export async function waitForCompletion<R>(
     requests.delete(request);
     settle();
   };
-  // An event stream stays open on purpose, so its first response ends the wait.
+  // Not each answered request emits 'requestfinished'. An event stream stays open
+  // on purpose, and Chromium can hold a request whose body the page never reads.
   const responseListener = (response: playwright.Response) => {
     const contentType = response.headers()['content-type'] ?? '';
+    const request = response.request();
     if (contentType.startsWith('text/event-stream')) {
-      requestEndedListener(response.request());
+      requestEndedListener(request);
+    } else {
+      setTimeout(
+        () => requestEndedListener(request),
+        getNavigationConfig().answerBodyTimeout
+      );
     }
   };
   const frameNavigateListener = (frame: playwright.Frame) => {
@@ -165,6 +172,7 @@ function getNavigationConfig() {
   return {
     networkIdleTimeout: TIMEOUTS.NETWORK_IDLE_TIMEOUT,
     completionTimeout: 15_000,
+    answerBodyTimeout: 2000,
     stabilityWait: TIMEOUTS.STABILITY_WAIT,
     defaultWait: TIMEOUTS.WAIT_FOR_COMPLETION,
   };
