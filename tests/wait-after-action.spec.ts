@@ -273,7 +273,7 @@ test('a page that sends requests all the time ends at the limit and names them',
   setServerContent(
     server,
     '/',
-    `<button type="button" onclick="setInterval(() => fetch('/poll'), 20)">Go</button>`
+    `<button type="button" onclick="fetch('/poll'); setInterval(() => fetch('/poll'), 20)">Go</button>`
   );
   server.route('/poll', (_req, res) => {
     setTimeout(() => res.end('ok'), 200);
@@ -470,4 +470,91 @@ test('a page that closes during the wait ends it', async ({
   // The wait ended with the page, long before its limit of 15 seconds.
   expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
   expect(JSON.stringify(result.content)).not.toContain('ended at its limit');
+});
+
+// A redirect makes a new request. When the last request of the chain fails, or
+// the frame goes away, the page change never comes, and nothing may wait for it.
+const changesWithoutEnd = [
+  {
+    name: 'a redirect whose target refuses the connection',
+    html: `<button type="button" onclick="document.querySelector('iframe').src = '/to-broken'">Go</button><iframe></iframe>`,
+  },
+  {
+    name: 'a frame that is removed while its page loads',
+    html: `<button type="button" onclick="const f = document.querySelector('iframe'); f.src = '/hang'; setTimeout(() => f.remove(), 50)">Go</button><iframe></iframe>`,
+  },
+  {
+    name: 'a frame removed after a redirect to a slow page',
+    html: `<button type="button" onclick="const f = document.querySelector('iframe'); f.src = '/to-hang'; setTimeout(() => f.remove(), 300)">Go</button><iframe></iframe>`,
+  },
+  {
+    name: 'a page change that the page stops after a redirect',
+    html: `<button type="button" onclick="location.href = '/to-hang'; setTimeout(() => window.stop(), 300)">Go</button>`,
+  },
+  {
+    name: 'a redirect that ends without content',
+    html: `<button type="button" onclick="location.href = '/to-nothing'">Go</button>`,
+  },
+];
+
+for (const { name, html } of changesWithoutEnd) {
+  test(`click does not wait for ${name}`, async ({ client, server }) => {
+    setServerContent(server, '/', html);
+    server.route('/broken', (req) => {
+      req.socket.destroy();
+    });
+    server.route('/hang', () => {
+      // Never answers.
+    });
+    server.route('/nothing', (_req, res) => {
+      res.writeHead(204);
+      res.end();
+    });
+    server.redirect('/to-broken', '/broken');
+    server.redirect('/to-hang', '/hang');
+    server.redirect('/to-nothing', '/nothing');
+    await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.PREFIX },
+    });
+
+    const start = Date.now();
+    const result = await client.callTool({
+      name: 'browser_click',
+      arguments: { selectors: [{ role: 'button', text: 'Go' }] },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(Date.now() - start).toBeLessThan(WELL_BELOW_LIMIT);
+  });
+}
+
+// Each answer starts the next request, and each answer is there at once. The
+// wait may not end between two of them.
+test('click waits for a long chain of fast requests', async ({
+  client,
+  server,
+}) => {
+  setServerContent(
+    server,
+    '/',
+    `<button type="button" onclick="(async () => { for (let i = 1; i <= 150; i++) { await (await fetch('/step')).text(); document.title = 'step ' + i; } })()">Go</button>`
+  );
+  server.route('/step', (_req, res) => {
+    res.end('ok');
+  });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const result = await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      selectors: [{ role: 'button', text: 'Go' }],
+      expectation: { includeSnapshot: true },
+    },
+  });
+
+  expect(JSON.stringify(result.content)).toContain('step 150');
 });

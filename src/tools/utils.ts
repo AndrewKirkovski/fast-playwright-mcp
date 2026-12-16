@@ -33,7 +33,8 @@ const pagesWithoutFrames = new WeakSet<playwright.Page>();
  * - no request that the page waits for is running (see AWAITED_TYPES),
  * - a page change that started has loaded,
  * - and the page had one more render opportunity (two animation frames) to
- *   react to the last answer. Anything that the answer started shows up there.
+ *   react to the last answer, in which it started nothing new. A request that
+ *   starts and ends inside that time counts too: its answer can start the next.
  * The wait also ends when the page closes or crashes and when a dialog blocks
  * the page. TIMEOUTS.COMPLETION_LIMIT is the last exit for a page that never
  * gets quiet. When it is reached, the answer says what was still running.
@@ -65,6 +66,10 @@ class ActionWatch {
   // the end of the change: the commit is.
   private readonly uncommitted = new Set<playwright.Request>();
   private loads = 0;
+  // Counts what the page started. Two equal values around a turn mean that
+  // nothing happened in it.
+  private started = 0;
+  private lastRequest: playwright.Request | undefined;
   private stopped = false;
   private limitReached = false;
   private stillRunning = '';
@@ -129,10 +134,11 @@ class ActionWatch {
     if (this.stopped) {
       return;
     }
+    const before = this.started;
     await this.pageTurn();
     // The turn can show a request or a page change that the last answer
-    // started. Then the action is not over.
-    if (this.busy()) {
+    // started. Then the action is not over, also when it ended already.
+    if (!this.stopped && (this.busy() || this.started !== before)) {
       await this.untilQuietStep();
     }
   }
@@ -168,7 +174,12 @@ class ActionWatch {
     if (this.loads > 0 || this.uncommitted.size > 0) {
       names.add('page load');
     }
-    for (const request of this.running) {
+    // Between two fast requests nothing runs. Then the last one is the reason.
+    const requests =
+      this.running.size === 0 && names.size === 0 && this.lastRequest
+        ? [this.lastRequest]
+        : this.running;
+    for (const request of requests) {
       names.add(
         `${request.method()} ${request.url().replace(QUERY_OR_HASH, '').slice(0, 120)}`
       );
@@ -180,7 +191,16 @@ class ActionWatch {
   }
 
   private readonly onRequest = (request: playwright.Request): void => {
+    // A redirect makes a new request, which takes the place of the old one. Only
+    // the last request of the chain can fail or change the page.
+    const from = request.redirectedFrom();
+    if (from) {
+      this.running.delete(from);
+      this.uncommitted.delete(from);
+    }
     if (AWAITED_TYPES.has(request.resourceType())) {
+      this.started++;
+      this.lastRequest = request;
       this.running.add(request);
     }
     if (request.isNavigationRequest()) {
@@ -241,6 +261,7 @@ class ActionWatch {
       return;
     }
     // Resolves at once for a change inside the document (pushState, hash).
+    this.started++;
     this.loads++;
     this.page
       .waitForLoadState('load', { timeout: TIMEOUTS.COMPLETION_LIMIT })
