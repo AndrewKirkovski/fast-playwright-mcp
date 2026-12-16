@@ -7,6 +7,7 @@ export async function waitForCompletion<R>(
   callback: () => Promise<R>
 ): Promise<R> {
   const requests = new Set<playwright.Request>();
+  let actionDone = false;
   let frameNavigated = false;
   let navigationCompleted = false;
   let waitCallback: () => void = () => {
@@ -15,12 +16,29 @@ export async function waitForCompletion<R>(
   const waitBarrier = new Promise<void>((f) => {
     waitCallback = f;
   });
+  // Done when the action returned, its requests ended, and a page change that it
+  // started has loaded. Without a page change, the requests alone decide.
+  const settle = () => {
+    if (
+      actionDone &&
+      !requests.size &&
+      (navigationCompleted || !frameNavigated)
+    ) {
+      waitCallback();
+    }
+  };
   const requestListener = (request: playwright.Request) =>
     requests.add(request);
-  const requestFinishedListener = (request: playwright.Request) => {
+  // Also runs for a failed request: it never emits 'requestfinished'.
+  const requestEndedListener = (request: playwright.Request) => {
     requests.delete(request);
-    if (!requests.size && navigationCompleted) {
-      waitCallback();
+    settle();
+  };
+  // An event stream stays open on purpose, so its first response ends the wait.
+  const responseListener = (response: playwright.Response) => {
+    const contentType = response.headers()['content-type'] ?? '';
+    if (contentType.startsWith('text/event-stream')) {
+      requestEndedListener(response.request());
     }
   };
   const frameNavigateListener = (frame: playwright.Frame) => {
@@ -41,9 +59,7 @@ export async function waitForCompletion<R>(
             toolsUtilsDebug('Network idle timeout reached:', error);
           });
         navigationCompleted = true;
-        if (!requests.size) {
-          waitCallback();
-        }
+        settle();
       } catch (error) {
         // Fallback if load states fail
         toolsUtilsDebug('Load state waiting failed, continuing:', error);
@@ -62,7 +78,9 @@ export async function waitForCompletion<R>(
     waitCallback();
   };
   tab.page.on('request', requestListener);
-  tab.page.on('requestfinished', requestFinishedListener);
+  tab.page.on('requestfinished', requestEndedListener);
+  tab.page.on('requestfailed', requestEndedListener);
+  tab.page.on('response', responseListener);
   tab.page.on('framenavigated', frameNavigateListener);
   const timeout = setTimeout(
     onTimeout,
@@ -70,16 +88,16 @@ export async function waitForCompletion<R>(
   );
   const dispose = () => {
     tab.page.off('request', requestListener);
-    tab.page.off('requestfinished', requestFinishedListener);
+    tab.page.off('requestfinished', requestEndedListener);
+    tab.page.off('requestfailed', requestEndedListener);
+    tab.page.off('response', responseListener);
     tab.page.off('framenavigated', frameNavigateListener);
     clearTimeout(timeout);
   };
   try {
     const result = await callback();
-    if (!(requests.size || frameNavigated)) {
-      navigationCompleted = true;
-      waitCallback();
-    }
+    actionDone = true;
+    settle();
     await waitBarrier;
     // Additional stability wait with context verification
     if (frameNavigated) {
