@@ -7,24 +7,37 @@ export async function waitForCompletion<R>(
   callback: () => Promise<R>
 ): Promise<R> {
   const requests = new Set<playwright.Request>();
-  let actionDone = false;
   let frameNavigated = false;
   let navigationCompleted = false;
+  let timedOut = false;
   let waitCallback: () => void = () => {
     // Default empty callback
   };
-  const waitBarrier = new Promise<void>((f) => {
-    waitCallback = f;
-  });
-  // Done when the action returned, its requests ended, and a page change that it
-  // started has loaded. Without a page change, the requests alone decide.
+  // Settled when the requests ended and a page change that started has loaded.
+  // Without a page change, the requests alone decide.
   const settle = () => {
     if (
-      actionDone &&
-      !requests.size &&
-      (navigationCompleted || !frameNavigated)
+      timedOut ||
+      (!requests.size && (navigationCompleted || !frameNavigated))
     ) {
       waitCallback();
+    }
+  };
+  const waitUntilSettled = () =>
+    new Promise<void>((f) => {
+      waitCallback = f;
+      settle();
+    });
+  // An answer can start the next request or a page change, for example after a
+  // login. The action is over when nothing runs after a short quiet time.
+  const waitUntilQuiet = async (): Promise<void> => {
+    await waitUntilSettled();
+    if (frameNavigated || timedOut) {
+      return;
+    }
+    await new Promise((f) => setTimeout(f, getNavigationConfig().defaultWait));
+    if (requests.size || frameNavigated) {
+      await waitUntilQuiet();
     }
   };
   const requestListener = (request: playwright.Request) =>
@@ -74,7 +87,7 @@ export async function waitForCompletion<R>(
   };
   const onTimeout = () => {
     dispose();
-    navigationCompleted = true;
+    timedOut = true;
     waitCallback();
   };
   tab.page.on('request', requestListener);
@@ -96,9 +109,7 @@ export async function waitForCompletion<R>(
   };
   try {
     const result = await callback();
-    actionDone = true;
-    settle();
-    await waitBarrier;
+    await waitUntilQuiet();
     // Additional stability wait with context verification
     if (frameNavigated) {
       await tab.waitForTimeout(getNavigationConfig().stabilityWait);
@@ -112,8 +123,6 @@ export async function waitForCompletion<R>(
           error
         );
       }
-    } else {
-      await tab.waitForTimeout(getNavigationConfig().defaultWait);
     }
     return result;
   } finally {

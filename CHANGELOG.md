@@ -80,7 +80,8 @@ This fork descends from [`tontoko/fast-playwright-mcp`](https://github.com/tonto
 - **An action that starts a request no longer waits for 15 seconds.** After a click, the server waits for
   the requests that the click started. Without a page change, this wait ended only at its limit, also when
   each request had succeeded. Failed requests and open event streams also held it. The wait now ends when
-  the requests end, fail, or turn into an event stream.
+  no request runs for one second. It includes a request that the first answer starts, and a page change
+  after the answer, for example after a login.
 - **`--save-trace` no longer crashes the server.** Playwright 1.61's `startTraceViewerServer()` throws
   when called without options; the trace-viewer startup (which only prints a convenience URL) is now
   guarded so a viewer failure can't take down the server. The trace file is still saved via context
