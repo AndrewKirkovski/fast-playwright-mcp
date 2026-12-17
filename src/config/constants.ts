@@ -4,21 +4,28 @@
 
 /**
  * Timeout values (in milliseconds)
+ *
+ * The waits after an action are signals, not times. These values are limits for
+ * the error case: the point where a wait that no signal ended gives up and the
+ * answer says so. The three limits of an action are:
+ * - DEFAULT_PAGE_TIMEOUT: the action limit. Playwright uses it for each action
+ *   of a page, and an action waits this long for its element to appear.
+ * - COMPLETION_LIMIT: the limit for the wait after an action (requests, page
+ *   load) and for what the caller named with `expectation.waitFor`.
+ * - FRAME_SIGNAL_LIMIT: the limit for one render opportunity of the page.
  */
 export const TIMEOUTS = {
   // Page operations
   DEFAULT_PAGE_TIMEOUT: 5000,
   LOAD_STATE_TIMEOUT: 5000,
-  NETWORK_IDLE_TIMEOUT: 2000,
   STABILITY_TIMEOUT: 3000,
-  RETRY_DELAY: 500,
+  COMPLETION_LIMIT: 15_000,
+  FRAME_SIGNAL_LIMIT: 1000,
 
   // Tool operations
   ELEMENT_DISCOVERY_TIMEOUT: 500,
   PAGE_ANALYSIS_TIMEOUT: 1000,
   PARALLEL_ANALYSIS_TIMEOUT: 2000,
-  WAIT_FOR_COMPLETION: 1000,
-  STABILITY_WAIT: 1500,
 
   // System operations
   PING_TIMEOUT: 5000,

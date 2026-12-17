@@ -28,11 +28,15 @@ async function resolveOrNull(
   response: Response
 ): Promise<playwright.Locator | null> {
   try {
+    // An assertion reports the page as it is now. It does not wait for an
+    // element: a missing element must be an answer, not a delay. A caller that
+    // expects the element later waits for it first (`browser_wait_for`).
     const { locator } = await resolveFirstElement(
       tab,
       selectors,
       label,
-      diveInIframes
+      diveInIframes,
+      0
     );
     return locator;
   } catch (error) {
