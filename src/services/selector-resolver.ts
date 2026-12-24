@@ -180,6 +180,7 @@ export class SelectorResolver {
       continueOnError = true,
       executionStrategy = 'hybrid',
       diveInIframes = false,
+      waitMs = 0,
     } = options;
 
     tabDebug(
@@ -193,32 +194,20 @@ export class SelectorResolver {
     const categorized = this._categorizeSelectors(validatedSelectors);
 
     try {
-      let results: SelectorResolutionResult[];
-      switch (executionStrategy) {
-        case 'parallel':
-          results = await this._resolveParallel(
-            categorized,
-            timeoutMs,
-            continueOnError,
-            diveInIframes
-          );
-          break;
-        case 'sequential':
-          results = await this._resolveSequential(
-            categorized,
-            timeoutMs,
-            continueOnError,
-            diveInIframes
-          );
-          break;
-        default:
-          results = await this._resolveHybrid(
-            categorized,
-            timeoutMs,
-            continueOnError,
-            diveInIframes
-          );
-      }
+      const resolveOnce = () =>
+        this._resolveOnce(
+          categorized,
+          executionStrategy,
+          timeoutMs,
+          continueOnError,
+          diveInIframes
+        );
+      const results = await this._resolveWhileAbsent(
+        await resolveOnce(),
+        resolveOnce,
+        waitMs,
+        diveInIframes
+      );
       this._notifyChosenFrame(results);
       return results;
     } catch (error) {
@@ -228,6 +217,221 @@ export class SelectorResolver {
       );
       throw error;
     }
+  }
+
+  private _resolveOnce(
+    categorized: CategorizedSelectors,
+    executionStrategy: 'parallel' | 'sequential' | 'hybrid',
+    timeoutMs: number,
+    continueOnError: boolean,
+    diveInIframes: boolean
+  ): Promise<SelectorResolutionResult[]> {
+    switch (executionStrategy) {
+      case 'parallel':
+        return this._resolveParallel(
+          categorized,
+          timeoutMs,
+          continueOnError,
+          diveInIframes
+        );
+      case 'sequential':
+        return this._resolveSequential(
+          categorized,
+          timeoutMs,
+          continueOnError,
+          diveInIframes
+        );
+      default:
+        return this._resolveHybrid(
+          categorized,
+          timeoutMs,
+          continueOnError,
+          diveInIframes
+        );
+    }
+  }
+
+  /**
+   * An action waits for its element, as Playwright does. When no selector
+   * matched and each failure is plain absence, wait with Playwright's own
+   * waiting until any of them appears, then resolve again. Anything else ends
+   * the loop at once: a match, an invalid selector, a refused ambiguous match,
+   * or a ref (a ref names an element of the last snapshot, so waiting cannot
+   * make it appear). Without `waitMs` nothing waits, which is what the reading
+   * tools use.
+   */
+  private async _resolveWhileAbsent(
+    first: SelectorResolutionResult[],
+    resolveOnce: () => Promise<SelectorResolutionResult[]>,
+    waitMs: number,
+    diveInIframes: boolean
+  ): Promise<SelectorResolutionResult[]> {
+    const deadline = Date.now() + waitMs;
+    const waited = { value: false };
+    const results = await this._resolveUntilDeadline(
+      first,
+      resolveOnce,
+      deadline,
+      diveInIframes,
+      waited
+    );
+    if (!waited.value) {
+      return results;
+    }
+    return results.map((result) =>
+      result.absent && result.error
+        ? {
+            ...result,
+            error: `${result.error}. Waited ${waitMs / 1000} s for it, the limit for an element.`,
+          }
+        : result
+    );
+  }
+
+  // A recursive step: wait for something to appear, resolve again, and look at
+  // the result. The recursion ends with a match, a result that no wait can
+  // change, or the deadline.
+  private async _resolveUntilDeadline(
+    results: SelectorResolutionResult[],
+    resolveOnce: () => Promise<SelectorResolutionResult[]>,
+    deadline: number,
+    diveInIframes: boolean,
+    waited: { value: boolean }
+  ): Promise<SelectorResolutionResult[]> {
+    const waitable = this._selectorsToWaitFor(results);
+    const left = deadline - Date.now();
+    if (waitable.length === 0 || left <= 0) {
+      return results;
+    }
+    waited.value = true;
+    await this._waitForAnyToAppear(waitable, diveInIframes, left);
+    return this._resolveUntilDeadline(
+      await resolveOnce(),
+      resolveOnce,
+      deadline,
+      diveInIframes,
+      waited
+    );
+  }
+
+  private _selectorsToWaitFor(
+    results: SelectorResolutionResult[]
+  ): ElementSelector[] {
+    if (results.some((r) => r.locator && !r.error)) {
+      return [];
+    }
+    if (results.some((r) => !r.absent)) {
+      return [];
+    }
+    return results
+      .map((r) => r.selector)
+      .filter((selector) => !isRefSelector(selector));
+  }
+
+  private _locatorFactory(
+    selector: ElementSelector
+  ): ((root: Page | Frame) => Locator) | undefined {
+    if (isRoleSelector(selector)) {
+      return (root) => {
+        let locator = root.getByRole(
+          selector.role as Parameters<typeof this.page.getByRole>[0]
+        );
+        if (selector.text) {
+          locator = locator.filter({ hasText: selector.text });
+        }
+        return locator;
+      };
+    }
+    if (isCSSSelector(selector)) {
+      return (root) => root.locator(selector.css);
+    }
+    if (isTextSelector(selector)) {
+      return (root) =>
+        selector.tag
+          ? root.locator(selector.tag).filter({ hasText: selector.text })
+          : root.getByText(selector.text);
+    }
+    return;
+  }
+
+  private _factoryOrDie(
+    selector: ElementSelector
+  ): (root: Page | Frame) => Locator {
+    const factory = this._locatorFactory(selector);
+    if (!factory) {
+      throw new Error('Unknown selector type');
+    }
+    return factory;
+  }
+
+  /**
+   * Resolve when any of the selectors has a match in the top document (or, with
+   * `diveInIframes`, in any frame, also one that appears or reloads later), or
+   * when the limit or a closed page ends the wait. The waiting is Playwright's
+   * own (`locator.waitFor`); one `or()` locator per frame covers the
+   * alternative selectors. Waits that lose the race end by their own timeout.
+   */
+  private _waitForAnyToAppear(
+    selectors: ElementSelector[],
+    diveInIframes: boolean,
+    ms: number
+  ): Promise<void> {
+    const factories = selectors
+      .map((selector) => this._locatorFactory(selector))
+      .filter((factory): factory is (root: Page | Frame) => Locator =>
+        Boolean(factory)
+      );
+    if (factories.length === 0) {
+      return Promise.resolve();
+    }
+    const anyOf = (root: Page | Frame) =>
+      factories
+        .map((factory) => factory(root))
+        .reduce((left, right) => left.or(right))
+        .first();
+    const deadline = Date.now() + ms;
+    return new Promise<void>((resolve) => {
+      const watched = new Set<Page | Frame>();
+      let finished = false;
+      const finish = () => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        clearTimeout(limit);
+        this.page.off('close', finish);
+        this.page.off('crash', finish);
+        this.page.off('frameattached', watch);
+        resolve();
+      };
+      const watch = (root: Page | Frame) => {
+        if (finished || watched.has(root)) {
+          return;
+        }
+        watched.add(root);
+        anyOf(root)
+          .waitFor({
+            state: 'attached',
+            timeout: Math.max(1, deadline - Date.now()),
+          })
+          .then(finish, () => {
+            // The limit, or a frame that went away. Another watcher, a new
+            // frame or the limit decides.
+          });
+      };
+      const limit = setTimeout(finish, ms);
+      this.page.on('close', finish);
+      this.page.on('crash', finish);
+      watch(this.page);
+      if (diveInIframes) {
+        this.page.on('frameattached', watch);
+        for (const frame of this.page.frames()) {
+          if (frame !== this.page.mainFrame()) {
+            watch(frame);
+          }
+        }
+      }
+    });
   }
 
   /**
@@ -375,11 +579,9 @@ export class SelectorResolver {
       ...categorized.text,
     ];
 
-    // Sequential execution is intentional here for ordered resolution
-    // Using sequential processing to maintain order and avoid concurrent DOM access
-    const promises = allSelectors.map(async (selector, index) => {
-      // Add small delay for each subsequent selector to maintain sequential nature
-      await new Promise((resolve) => setTimeout(resolve, index * 10));
+    // The results keep the order of the selectors. No pause between the
+    // lookups: a timer does not make them any more sequential.
+    const promises = allSelectors.map(async (selector) => {
       try {
         return await this._resolveSelectorWithTimeout(
           selector,
@@ -436,11 +638,7 @@ export class SelectorResolver {
       ...categorized.text,
     ];
 
-    // Sequential execution for CSS, role, and text selectors to avoid overwhelming the page
-    // Process with small delays to maintain sequential nature while avoiding lint issues
-    const otherPromises = otherSelectors.map(async (selector, index) => {
-      // Add small delay for each subsequent selector
-      await new Promise((resolve) => setTimeout(resolve, index * 10));
+    const otherPromises = otherSelectors.map(async (selector) => {
       try {
         return await this._resolveSelectorWithTimeout(
           selector,
@@ -471,8 +669,9 @@ export class SelectorResolver {
   ): Promise<SelectorResolutionResult> {
     const startTime = Date.now();
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timer = setTimeout(() => {
         reject(new Error(`Selector resolution timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     });
@@ -489,6 +688,8 @@ export class SelectorResolver {
       };
     } catch (error) {
       return this._createErrorResult(selector, error, Date.now() - startTime);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -536,6 +737,7 @@ export class SelectorResolver {
           selector,
           confidence: 0,
           strategy: ResolutionStrategy.REF,
+          absent: true,
           error: `Ref ${selector.ref} not found in current page state`,
         };
       }
@@ -568,16 +770,10 @@ export class SelectorResolver {
         locator,
         count,
         root: matchRoot,
-      } = await this._locateAcrossFrames((root) => {
-        let l = root.getByRole(
-          selector.role as Parameters<typeof this.page.getByRole>[0]
-        );
-        // Add text filtering if specified
-        if (selector.text) {
-          l = l.filter({ hasText: selector.text });
-        }
-        return l;
-      }, diveInIframes);
+      } = await this._locateAcrossFrames(
+        this._factoryOrDie(selector),
+        diveInIframes
+      );
       const confidence: number = selector.text
         ? SelectorConfidence.HIGH
         : SelectorConfidence.MEDIUM;
@@ -593,6 +789,7 @@ export class SelectorResolver {
           confidence: 0,
           strategy: ResolutionStrategy.ROLE_SEQUENTIAL,
           alternatives,
+          absent: true,
           error: selector.text
             ? `No elements found with role "${selector.role}" and text "${selector.text}"`
             : `No elements found with role "${selector.role}"`,
@@ -655,7 +852,7 @@ export class SelectorResolver {
         count,
         root: matchRoot,
       } = await this._locateAcrossFrames(
-        (root) => root.locator(selector.css),
+        this._factoryOrDie(selector),
         diveInIframes
       );
 
@@ -665,6 +862,7 @@ export class SelectorResolver {
           selector,
           confidence: 0,
           strategy: ResolutionStrategy.CSS_PARALLEL,
+          absent: true,
           error: `No elements found matching CSS selector "${selector.css}"`,
         };
       }
@@ -734,10 +932,7 @@ export class SelectorResolver {
         count,
         root: matchRoot,
       } = await this._locateAcrossFrames(
-        (root) =>
-          selector.tag
-            ? root.locator(selector.tag).filter({ hasText: selector.text })
-            : root.getByText(selector.text),
+        this._factoryOrDie(selector),
         diveInIframes
       );
 
@@ -749,6 +944,7 @@ export class SelectorResolver {
           confidence: 0,
           strategy: ResolutionStrategy.TEXT_FALLBACK,
           alternatives,
+          absent: true,
           error: selector.tag
             ? `No elements found with text "${selector.text}" in ${selector.tag} tags`
             : `No elements found with text "${selector.text}"`,

@@ -1,5 +1,6 @@
 import type * as playwright from 'playwright';
 import { z } from 'zod';
+import { TIMEOUTS } from '../config/constants.js';
 import { expectationSchema } from '../schemas/expectation.js';
 import {
   diveInIframesSchema,
@@ -57,7 +58,10 @@ const evaluate = defineTabTool({
     if (params.selectors && params.selectors.length > 0) {
       const resolutionResults = await tab.resolveElementLocators(
         params.selectors,
-        { diveInIframes: params.diveInIframes }
+        {
+          diveInIframes: params.diveInIframes,
+          waitMs: TIMEOUTS.DEFAULT_PAGE_TIMEOUT,
+        }
       );
       const successfulResults = resolutionResults.filter(
         (r) => r.locator && !r.error
